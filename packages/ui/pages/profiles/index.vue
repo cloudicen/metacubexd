@@ -449,18 +449,22 @@ const onCopyShareUrl = async () => {
             <Button
               v-if="hasFeature('visual-config-editor')"
               class="btn-primary btn-xs"
-              :icon="IconBraces"
               @click="router.push(`/profiles/${p.id}/edit`)"
             >
-              {{ t('visualEditor') }}
+              <IconBraces :size="15" />{{ t('visualEditor') }}
             </Button>
             <Button
               class="btn-xs"
-              :icon="IconPencil"
               :loading="isBusy(`edit:${p.id}`)"
-              @click="openEditor(p.id, p.name)"
+              @click="
+                hasFeature('visual-config-editor')
+                  ? router.push(`/profiles/${p.id}/edit?mode=yaml`)
+                  : openEditor(p.id, p.name)
+              "
             >
-              {{ t('profilesEdit') }}
+              <IconPencil :size="15" />{{
+                hasFeature('visual-config-editor') ? 'YAML' : t('profilesEdit')
+              }}
             </Button>
             <Button
               v-if="p.type === 'remote'"

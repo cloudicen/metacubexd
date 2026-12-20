@@ -1,3 +1,4 @@
+export { DNS_RULE_TYPES } from './policies'
 export { applyPatch } from './apply'
 export { diffDocument } from './diff'
 export { openDocument, replaceDocumentData } from './document'

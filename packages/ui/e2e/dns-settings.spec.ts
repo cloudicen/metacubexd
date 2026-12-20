@@ -51,7 +51,10 @@ beforeAll(async () => {
     await new Promise((done) => setTimeout(done, 100))
   }
   if (!listening) throw new Error('DNS test server did not start')
-  browser = await chromium.launch({ headless: true })
+  browser = await chromium.launch({
+    headless: true,
+    channel: process.env.PLAYWRIGHT_CHANNEL,
+  })
 })
 afterAll(async () => {
   await browser?.close()
@@ -147,6 +150,8 @@ async function openPanel(managed: boolean, width = 1280) {
       return route.fulfill({
         json: {
           ...snapshot(result.document.yaml),
+          patch: route.request().postDataJSON().patch,
+          validatedDigest: 'validated',
           conflicts: result.conflicts,
         },
       })
@@ -208,6 +213,119 @@ async function screenshot(page: Page, name: string) {
 }
 
 describe('DNS editor in the browser', () => {
+  it('edits routing, groups and DNS in the same reviewed YAML draft', async () => {
+    const test = await openPanel(true)
+    const { page } = test
+    try {
+      await test.panel
+        .getByRole('link', { name: 'Open full Profile editor' })
+        .click()
+      const check = page.getByRole('button', { name: 'Validate & preview' })
+      await check.waitFor()
+      const capture = async (name: string) => {
+        if (process.env.DNS_SCREENSHOT_DIR) {
+          mkdirSync(process.env.DNS_SCREENSHOT_DIR, { recursive: true })
+          await page.screenshot({
+            path: resolve(process.env.DNS_SCREENSHOT_DIR, name + '.png'),
+            animations: 'disabled',
+          })
+        }
+      }
+      await page
+        .getByRole('button', { name: 'Add', exact: true })
+        .first()
+        .click()
+      await expect.poll(() => check.isDisabled()).toBe(true)
+      await page
+        .getByPlaceholder('example.org', { exact: true })
+        .fill('example.org')
+      await page.getByPlaceholder('example.org', { exact: true }).press('Tab')
+      await page.getByRole('button', { name: 'Group 0' }).click()
+      await page.getByRole('button', { name: 'Group', exact: true }).click()
+      const dialog = page.getByRole('dialog')
+      await dialog.getByLabel('name', { exact: true }).fill('Selected')
+      await dialog.getByLabel('proxies', { exact: true }).fill('DIRECT')
+      await dialog.getByRole('button', { name: 'Save', exact: true }).click()
+      await dialog.waitFor({ state: 'hidden' })
+      await page.getByRole('button', { name: 'Routing rules 2' }).click()
+      await page.getByLabel('Policy', { exact: true }).first().fill('Selected')
+      await page.getByLabel('Policy', { exact: true }).first().press('Tab')
+      await capture('rules')
+      await page.getByRole('button', { name: /DNS policies/ }).click()
+      await page.locator('#dns-enhanced-mode').selectOption('fake-ip')
+      await page.locator('#dns-filter-mode').selectOption('rule')
+      await page
+        .getByRole('button', { name: 'Add', exact: true })
+        .first()
+        .click()
+      await page
+        .getByPlaceholder('example.org', { exact: true })
+        .fill('example.org')
+      await page.getByPlaceholder('example.org', { exact: true }).press('Tab')
+      const policy = page
+        .locator('section')
+        .filter({
+          has: page.getByRole('heading', { name: 'nameserver-policy' }),
+        })
+        .last()
+      await policy.getByRole('button', { name: 'Add', exact: true }).click()
+      await policy
+        .getByPlaceholder('+.example.org')
+        .last()
+        .fill('+.example.org')
+      await policy.getByPlaceholder('+.example.org').last().press('Tab')
+      await policy
+        .getByRole('textbox', { name: 'Nameserver', exact: true })
+        .last()
+        .fill('1.1.1.1\n9.9.9.9')
+      await policy
+        .getByRole('textbox', { name: 'Nameserver', exact: true })
+        .last()
+        .press('Tab')
+      await capture('dns')
+      await page.getByRole('button', { name: 'YAML', exact: true }).click()
+      const input = page.locator('.monaco-editor textarea').first()
+      await input.waitFor()
+      await input.focus()
+      await page.keyboard.press('ControlOrMeta+a')
+      await page.keyboard.press('ArrowLeft')
+      await page.keyboard.insertText(']')
+      await expect.poll(() => check.isDisabled()).toBe(true)
+      await page.keyboard.press('ControlOrMeta+z')
+      await expect.poll(() => check.isEnabled()).toBe(true)
+      await page.keyboard.press('ControlOrMeta+a')
+      await page.keyboard.press('ArrowLeft')
+      await page.keyboard.insertText('mode: rule\n')
+      await expect
+        .poll(() => page.locator('.view-lines').first().innerText())
+        .toContain('MATCH,real-ip')
+      await page.getByRole('button', { name: 'Visual', exact: true }).click()
+      await capture('yaml-edited')
+      await check.click({ timeout: 4000 })
+      await dialog.getByText(/Mihomo validated/).waitFor()
+      expect(test.writes()).toBe(0)
+      await dialog.getByRole('button', { name: 'Validate and apply' }).click()
+      await expect.poll(() => test.writes()).toBe(1)
+      expect(openDocument(test.yaml()).data).toMatchObject({
+        mode: 'rule',
+        rules: ['DOMAIN-SUFFIX,example.org,Selected', 'MATCH,DIRECT'],
+        'proxy-groups': [{ name: 'Selected', proxies: ['DIRECT'] }],
+        dns: {
+          'fake-ip-filter': [
+            'DOMAIN-SUFFIX,example.org,fake-ip',
+            'MATCH,real-ip',
+          ],
+          'nameserver-policy': {
+            '+.internal.example': '192.0.2.53',
+            '+.example.org': ['1.1.1.1', '9.9.9.9'],
+          },
+        },
+      })
+    } finally {
+      await test.context.close()
+    }
+  })
+
   it('shows capability feedback instead of fake-ip and a misleading save button', async () => {
     const test = await openPanel(false)
     try {

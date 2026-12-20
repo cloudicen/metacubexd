@@ -5,6 +5,7 @@ import type {
   ConfigResourceReferenceKind,
   ConfigValue,
 } from './types'
+import { validatePolicies } from './policies'
 import { NAMED_ARRAYS } from './types'
 import { isObject } from './values'
 
@@ -275,7 +276,17 @@ function validateRuleCollections(
     }
   }
   for (const collection of ruleCollections) {
-    if (!Array.isArray(collection.rules)) continue
+    if (collection.rules == null) continue
+    if (!Array.isArray(collection.rules)) {
+      diagnostics.push({
+        path: collection.path,
+        code: 'invalid-rule',
+        message: 'Expected a list of rules',
+        severity: 'error',
+      })
+      continue
+    }
+    let matched = false
     collection.rules.forEach((rule, index) => {
       if (typeof rule !== 'string' || !rule.includes(',')) {
         diagnostics.push({
@@ -288,6 +299,24 @@ function validateRuleCollections(
       }
       const parts = splitRuleFields(rule)
       const ruleType = parts[0]?.toUpperCase()
+      const path = [...collection.path, index]
+      if (matched)
+        diagnostics.push({
+          path,
+          code: 'invalid-rule',
+          message: 'Unreachable after MATCH',
+          severity: 'warning',
+        })
+      if (!ruleType || !parts[1] || (ruleType !== 'MATCH' && !parts[2])) {
+        diagnostics.push({
+          path,
+          code: 'invalid-rule',
+          message: 'Expected TYPE,value,policy or MATCH,policy',
+          severity: 'error',
+        })
+        return
+      }
+      if (ruleType === 'MATCH') matched = true
       if (ruleType === 'RULE-SET' && parts[1] && !ruleProviders.has(parts[1])) {
         diagnostics.push({
           path: [...collection.path, index],
@@ -319,6 +348,7 @@ export function validateDocument(data: ConfigObject): ConfigDiagnostic[] {
   const ruleProviders = mapNames(data, 'rule-providers')
 
   validateNamedSections(data, proxyProviders, diagnostics)
+  validatePolicies(data, diagnostics)
 
   for (const reference of listResourceReferences(data)) {
     if (names.has(reference.name)) continue

@@ -128,7 +128,9 @@ export function useActiveProfileEditor() {
     draftDocument.value = replaceDocumentData(draftDocument.value, next)
   }
 
-  const save = async (): Promise<ActiveProfileEditorSaveResult> => {
+  const save = async (
+    validatedDigest?: string,
+  ): Promise<ActiveProfileEditorSaveResult> => {
     const currentSnapshot = snapshot.value
     const currentDocument = draftDocument.value
     if (!currentSnapshot || !currentDocument) return 'error'
@@ -142,7 +144,13 @@ export function useActiveProfileEditor() {
     saving.value = true
     errorMessage.value = ''
     try {
-      await api.applyProfileEditor(currentSnapshot.profile.id, patch)
+      if (validatedDigest)
+        await api.applyProfileEditor(
+          currentSnapshot.profile.id,
+          patch,
+          validatedDigest,
+        )
+      else await api.applyProfileEditor(currentSnapshot.profile.id, patch)
       return 'saved'
     } catch (error) {
       errorMessage.value = controlErrorMessage(error)

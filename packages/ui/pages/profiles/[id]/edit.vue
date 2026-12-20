@@ -4,6 +4,7 @@ import type {
   ConfigObject,
   ConfigPatchConflict,
   ConfigPatchOperation,
+  ConfigValue,
 } from '@metacubexd/config-editor'
 import type {
   ProfileEditorPreview,
@@ -11,6 +12,7 @@ import type {
 } from '~/types/control'
 import {
   applyPatch,
+  ConfigDocumentError,
   diffDocument,
   hashConfigValue,
   openDocument,
@@ -20,10 +22,9 @@ import {
   IconAlertTriangle,
   IconArrowLeft,
   IconBraces,
-  IconChevronDown,
-  IconChevronUp,
   IconCloud,
   IconCode,
+  IconDatabase,
   IconDeviceFloppy,
   IconEye,
   IconGripVertical,
@@ -72,7 +73,11 @@ const applying = ref(false)
 const resetting = ref(false)
 const previewing = ref(false)
 const loadError = ref('')
-const mode = ref<'visual' | 'yaml'>('visual')
+const mode = ref<'visual' | 'yaml'>(
+  route.query.mode === 'yaml' ? 'yaml' : 'visual',
+)
+const tab = ref('rules')
+const previewSource = ref('')
 const originalYaml = ref('')
 const yamlText = ref('')
 const documentState = shallowRef<ConfigDocument | null>(null)
@@ -82,7 +87,10 @@ const resolutionDirty = ref(false)
 
 const sectionModal = ref<{ open: () => void; close: () => void }>()
 const resourceModal = ref<{ open: () => void; close: () => void }>()
-const previewModal = ref<{ open: () => void; close: () => void }>()
+const previewModal = ref<{
+  open: () => void
+  close: (force?: boolean) => void
+}>()
 const editingSection = ref('')
 const sectionDraft = ref<unknown>({})
 const resourceKind = ref<ResourceKind>('proxy')
@@ -122,7 +130,9 @@ const dirty = computed(
     Boolean(snapshot.value?.conflicts.length),
 )
 const proxies = computed<LooseObject[]>(() =>
-  Array.isArray(configData.value.proxies) ? configData.value.proxies : [],
+  Array.isArray(configData.value.proxies)
+    ? configData.value.proxies.map((item: LooseObject) => item ?? {})
+    : [],
 )
 const providers = computed(
   () =>
@@ -135,11 +145,13 @@ const providers = computed(
 )
 const groups = computed<LooseObject[]>(() =>
   Array.isArray(configData.value['proxy-groups'])
-    ? configData.value['proxy-groups']
+    ? configData.value['proxy-groups'].map((item: LooseObject) => item ?? {})
     : [],
 )
 const rules = computed<string[]>(() =>
-  Array.isArray(configData.value.rules) ? configData.value.rules : [],
+  Array.isArray(configData.value.rules)
+    ? configData.value.rules.map(String)
+    : [],
 )
 const ruleProviders = computed(
   () =>
@@ -150,12 +162,68 @@ const ruleProviders = computed(
         : {},
     ) as Array<[string, LooseObject]>,
 )
+const targets = computed(() => [
+  ...new Set(
+    [
+      ...groups.value.map((item) => item.name),
+      ...proxies.value.map((item) => item.name),
+      'DIRECT',
+      'REJECT',
+      'REJECT-DROP',
+      'REJECT-TINYGIF',
+      'PASS',
+      'COMPATIBLE',
+    ].filter((name): name is string => typeof name === 'string' && !!name),
+  ),
+])
+const providerNames = computed(() => ruleProviders.value.map(([name]) => name))
+const tabs = computed(() => [
+  {
+    key: 'rules',
+    icon: IconRoute,
+    title: t('policyRouting'),
+    count: rules.value.length,
+  },
+  {
+    key: 'groups',
+    icon: IconCloud,
+    title: t('visualEditorGroup'),
+    count: groups.value.length,
+  },
+  {
+    key: 'dns',
+    icon: IconDatabase,
+    title: t('policyDns'),
+    count: sectionCount('dns'),
+  },
+  { key: 'settings', icon: IconSettings, title: t('visualEditorSettings') },
+])
 const diagnostics = computed(() => documentState.value?.diagnostics ?? [])
 const hasDocumentErrors = computed(() =>
   diagnostics.value.some((diagnostic) => diagnostic.severity === 'error'),
 )
 const activeApplyLabel = computed(() =>
   snapshot.value?.active ? t('visualEditorApply') : t('visualEditorActivate'),
+)
+const canPreview = computed(
+  () =>
+    !yamlError.value &&
+    !hasDocumentErrors.value &&
+    !snapshot.value?.conflicts.length &&
+    !resetting.value &&
+    !applying.value &&
+    !previewing.value,
+)
+const canApply = computed(
+  () =>
+    canPreview.value &&
+    dirty.value &&
+    (resolutionDirty.value ||
+      documentState.value?.revision !== snapshot.value?.revision) &&
+    previewSource.value === yamlText.value &&
+    !!preview.value?.validatedDigest &&
+    !preview.value.conflicts.length &&
+    !preview.value.diagnostics.some((item) => item.severity === 'error'),
 )
 const sectionSchema = computed(() => configSectionSchema(editingSection.value))
 const commonResourceFields = computed(() => {
@@ -219,17 +287,24 @@ watch(
   { immediate: true },
 )
 
+function yamlMessage(error: unknown) {
+  if (error instanceof ConfigDocumentError) return error.errors.join('\n')
+  return error instanceof Error ? error.message : String(error)
+}
+
 let yamlValidateTimer: ReturnType<typeof setTimeout> | null = null
 watch(yamlText, (source) => {
-  if (mode.value !== 'yaml') return
   if (yamlValidateTimer) clearTimeout(yamlValidateTimer)
+  previewSource.value = ''
+  if (mode.value !== 'yaml') return
   yamlValidateTimer = setTimeout(() => {
     yamlValidateTimer = null
     try {
-      openDocument(source)
+      if (mode.value !== 'yaml' || yamlText.value !== source) return
+      documentState.value = openDocument(source)
       yamlError.value = ''
     } catch (error) {
-      yamlError.value = error instanceof Error ? error.message : String(error)
+      yamlError.value = yamlMessage(error)
     }
   }, 200)
 })
@@ -242,11 +317,24 @@ onUnmounted(() => {
 
 function syncDocumentData(next: LooseObject) {
   if (!documentState.value) return
-  const doc = replaceDocumentData(documentState.value, next as ConfigObject)
+  let doc: ConfigDocument
+  try {
+    doc = replaceDocumentData(documentState.value, next as ConfigObject)
+  } catch (error) {
+    yamlError.value = yamlMessage(error)
+    return
+  }
   documentState.value = doc
   configData.value = clone(doc.data)
   yamlText.value = doc.yaml
   yamlError.value = ''
+}
+
+function updateDns(key: string, value: ConfigValue | undefined) {
+  const dns = { ...configData.value.dns }
+  if (value === undefined) delete dns[key]
+  else dns[key] = value
+  syncDocumentData({ ...configData.value, dns })
 }
 
 function switchMode(next: 'visual' | 'yaml') {
@@ -257,7 +345,7 @@ function switchMode(next: 'visual' | 'yaml') {
       configData.value = clone(doc.data)
       yamlError.value = ''
     } catch (error) {
-      yamlError.value = error instanceof Error ? error.message : String(error)
+      yamlError.value = yamlMessage(error)
       return
     }
   }
@@ -418,38 +506,6 @@ function removeResource(kind: ResourceKind, indexOrName: number | string) {
   syncDocumentData(next)
 }
 
-function updateRule(index: number, value: string) {
-  const next = clone(configData.value)
-  const items = [...rules.value]
-  items[index] = value
-  next.rules = items
-  syncDocumentData(next)
-}
-
-function addRule() {
-  const next = clone(configData.value)
-  next.rules = [...rules.value, 'MATCH,DIRECT']
-  syncDocumentData(next)
-}
-
-function removeRule(index: number) {
-  const next = clone(configData.value)
-  next.rules = rules.value.filter((_, itemIndex) => itemIndex !== index)
-  syncDocumentData(next)
-}
-
-function moveRule(index: number, delta: number) {
-  const target = index + delta
-  if (target < 0 || target >= rules.value.length) return
-  const items = [...rules.value]
-  const [item] = items.splice(index, 1)
-  if (item === undefined) return
-  items.splice(target, 0, item)
-  const next = clone(configData.value)
-  next.rules = items
-  syncDocumentData(next)
-}
-
 function startDrag(kind: 'proxy' | 'provider', name: string) {
   draggedResource.value = { kind, name }
 }
@@ -540,12 +596,18 @@ function currentPatch() {
 }
 
 async function showPreview() {
+  if (!canPreview.value) return
   previewing.value = true
+  const source = yamlText.value
+  const id = profileId.value
   try {
-    preview.value = await api.previewProfileEditor(
+    const result = await api.previewProfileEditor(
       profileId.value,
       currentPatch(),
     )
+    if (source !== yamlText.value || id !== profileId.value) return
+    previewSource.value = source
+    preview.value = result
     previewModal.value?.open()
   } catch (error) {
     toast.error(t('visualEditorPreviewFailed'), {
@@ -557,13 +619,21 @@ async function showPreview() {
 }
 
 async function applyChanges() {
+  if (!canApply.value) return
   applying.value = true
   try {
-    await api.applyProfileEditor(profileId.value, currentPatch())
+    await api.applyProfileEditor(
+      profileId.value,
+      currentPatch(),
+      preview.value!.validatedDigest,
+    )
+    previewModal.value?.close(true)
     await kernelStore.fetchStatus().catch(() => {})
     toast.success(t('visualEditorApplied'))
     await loadEditor()
   } catch (error) {
+    previewSource.value = ''
+    previewModal.value?.close(true)
     toast.error(t('visualEditorApplyFailed'), {
       description: controlErrorMessage(error),
     })
@@ -653,6 +723,7 @@ if (import.meta.client) {
           <Button
             class="btn-ghost btn-sm"
             :icon="IconArrowLeft"
+            :aria-label="t('visualEditorBack')"
             @click="router.push('/profiles')"
           />
           <div class="min-w-0 flex-1">
@@ -694,29 +765,19 @@ if (import.meta.client) {
           <Button
             v-if="snapshot.profile.type === 'remote'"
             class="btn-sm btn-warning"
-            :icon="IconTrash"
             :loading="resetting"
+            :disabled="previewing || applying"
             @click="resetOverlay"
           >
-            {{ t('visualEditorReset') }}
-          </Button>
-          <Button
-            class="btn-sm"
-            :icon="IconEye"
-            :loading="previewing"
-            :disabled="Boolean(yamlError)"
-            @click="showPreview"
-          >
-            {{ t('visualEditorPreview') }}
+            <IconTrash :size="16" />{{ t('visualEditorReset') }}
           </Button>
           <Button
             class="btn-primary btn-sm"
-            :icon="IconDeviceFloppy"
-            :loading="applying"
-            :disabled="!dirty || Boolean(yamlError) || hasDocumentErrors"
-            @click="applyChanges"
+            :loading="previewing"
+            :disabled="!canPreview"
+            @click="showPreview"
           >
-            {{ activeApplyLabel }}
+            <IconEye :size="16" />{{ t('policyCheck') }}
           </Button>
         </div>
       </header>
@@ -753,17 +814,73 @@ if (import.meta.client) {
 
       <div
         v-if="yamlError"
-        class="rounded-xl bg-error/10 p-3 text-sm text-error"
+        class="rounded-xl bg-error/10 p-3 text-sm whitespace-pre-wrap text-error"
       >
         {{ yamlError }}
       </div>
 
+      <div
+        v-else-if="diagnostics.length"
+        role="alert"
+        class="max-h-36 shrink-0 overflow-auto rounded-xl border p-3 text-sm"
+        :class="
+          hasDocumentErrors
+            ? 'border-error/30 bg-error/5'
+            : 'border-warning/40 bg-warning/5'
+        "
+      >
+        <div
+          v-for="(item, index) in diagnostics"
+          :key="index"
+          :class="item.severity === 'error' ? 'text-error' : 'text-warning'"
+        >
+          <code>{{ item.path.join('.') || '/' }}</code> · {{ item.message }}
+        </div>
+      </div>
       <ClientOnly v-if="mode === 'yaml'">
         <MonacoYamlEditor v-model="yamlText" />
       </ClientOnly>
 
-      <div v-else class="grid items-start gap-4 xl:grid-cols-3">
+      <div
+        v-else
+        class="grid min-w-0 items-start gap-4"
+        :class="tab === 'groups' && 'lg:grid-cols-2'"
+      >
+        <nav
+          class="col-span-full flex flex-wrap gap-1 rounded-xl bg-base-200 p-1"
+        >
+          <button
+            v-for="item in tabs"
+            :key="item.key"
+            class="btn flex-1 whitespace-nowrap btn-sm"
+            :class="tab === item.key ? 'btn-primary' : 'btn-ghost'"
+            :aria-pressed="tab === item.key"
+            @click="tab = item.key"
+          >
+            <component :is="item.icon" :size="16" />{{ item.title }}
+            <span v-if="item.count !== undefined" class="badge badge-sm">{{
+              item.count
+            }}</span>
+          </button>
+        </nav>
         <section
+          v-if="tab === 'dns'"
+          class="grid min-w-0 gap-3 rounded-2xl border border-base-content/10 bg-base-200 p-4"
+        >
+          <DnsPolicyFields
+            :draft="configData.dns ?? {}"
+            :providers="providerNames"
+            @change="updateDns"
+          />
+          <button
+            class="btn justify-self-start btn-ghost btn-sm"
+            @click="openSection('dns')"
+          >
+            {{ t('policyOtherDns') }}
+          </button>
+        </section>
+        <section
+          v-if="tab === 'settings'"
           class="rounded-2xl border border-base-content/10 bg-base-200 p-4"
         >
           <div
@@ -771,7 +888,7 @@ if (import.meta.client) {
           >
             <IconSettings :size="20" /> {{ t('visualEditorSettings') }}
           </div>
-          <div class="flex flex-col gap-2">
+          <div class="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
             <button
               v-for="section in SETTINGS_SECTIONS"
               :key="section"
@@ -787,22 +904,19 @@ if (import.meta.client) {
         </section>
 
         <section
-          class="rounded-2xl border border-base-content/10 bg-base-200 p-4"
+          v-if="tab === 'groups'"
+          class="min-w-0 rounded-2xl border border-base-content/10 bg-base-200 p-4"
         >
           <div class="mb-3 flex items-center justify-between gap-2">
             <div class="flex items-center gap-2 text-lg font-bold text-primary">
               <IconCloud :size="20" /> {{ t('visualEditorResources') }}
             </div>
             <div class="flex gap-1">
+              <Button class="btn-ghost btn-xs" @click="addResource('proxy')">{{
+                t('visualEditorProxy')
+              }}</Button>
               <Button
                 class="btn-ghost btn-xs"
-                :icon="IconPlus"
-                @click="addResource('proxy')"
-                >{{ t('visualEditorProxy') }}</Button
-              >
-              <Button
-                class="btn-ghost btn-xs"
-                :icon="IconPlus"
                 @click="addResource('provider')"
                 >{{ t('proxyProviders') }}</Button
               >
@@ -868,17 +982,15 @@ if (import.meta.client) {
         </section>
 
         <section
-          class="rounded-2xl border border-base-content/10 bg-base-200 p-4"
+          v-if="tab === 'groups'"
+          class="min-w-0 rounded-2xl border border-base-content/10 bg-base-200 p-4"
         >
           <div class="mb-3 flex items-center justify-between gap-2">
             <div class="flex items-center gap-2 text-lg font-bold text-primary">
               <IconRoute :size="20" /> {{ t('visualEditorRouting') }}
             </div>
-            <Button
-              class="btn-ghost btn-xs"
-              :icon="IconPlus"
-              @click="addResource('group')"
-              >{{ t('visualEditorGroup') }}</Button
+            <Button class="btn-ghost btn-xs" @click="addResource('group')"
+              ><IconPlus :size="16" />{{ t('visualEditorGroup') }}</Button
             >
           </div>
           <div class="flex flex-col gap-3">
@@ -906,7 +1018,9 @@ if (import.meta.client) {
               </div>
               <div class="mt-2 flex flex-wrap gap-1">
                 <span
-                  v-for="(name, bindingIndex) in group.proxies || []"
+                  v-for="(name, bindingIndex) in Array.isArray(group.proxies)
+                    ? group.proxies
+                    : []"
                   :key="`proxy-${name}`"
                   class="badge gap-0.5 badge-sm"
                 >
@@ -945,7 +1059,9 @@ if (import.meta.client) {
                   </button>
                 </span>
                 <span
-                  v-for="(name, bindingIndex) in group.use || []"
+                  v-for="(name, bindingIndex) in Array.isArray(group.use)
+                    ? group.use
+                    : []"
                   :key="`provider-${name}`"
                   class="badge gap-0.5 badge-sm badge-info"
                 >
@@ -979,7 +1095,7 @@ if (import.meta.client) {
                   >{{ t('visualEditorDropHint') }}</span
                 >
               </div>
-              <div class="mt-3 grid gap-2 xl:hidden">
+              <div class="mt-3 grid gap-2 sm:grid-cols-2">
                 <select
                   class="select-bordered select select-xs"
                   :aria-label="t('visualEditorProxy')"
@@ -987,11 +1103,14 @@ if (import.meta.client) {
                 >
                   <option value="">+ {{ t('visualEditorProxy') }}</option>
                   <option
-                    v-for="proxy in proxies"
-                    :key="String(proxy.name)"
-                    :value="String(proxy.name)"
+                    v-for="name in targets.filter(
+                      (name) =>
+                        name !== group.name && !group.proxies?.includes?.(name),
+                    )"
+                    :key="name"
+                    :value="name"
                   >
-                    {{ proxy.name }}
+                    {{ name }}
                   </option>
                 </select>
                 <select
@@ -1006,42 +1125,20 @@ if (import.meta.client) {
                 </select>
               </div>
             </article>
-
-            <div class="mt-2 flex items-center justify-between">
-              <h3 class="font-semibold">{{ t('rules') }}</h3>
-              <Button
-                class="btn-ghost btn-xs"
-                :icon="IconPlus"
-                @click="addRule"
-                >{{ t('add') }}</Button
-              >
-            </div>
-            <div
-              v-for="(rule, index) in rules"
-              :key="`${index}-${rule}`"
-              class="flex items-center gap-1 rounded-lg bg-base-100 p-2"
-            >
-              <input
-                class="input-bordered input min-w-0 flex-1 font-mono input-xs"
-                :value="rule"
-                @change="
-                  updateRule(index, ($event.target as HTMLInputElement).value)
-                "
-              />
-              <button :disabled="index === 0" @click="moveRule(index, -1)">
-                <IconChevronUp :size="15" />
-              </button>
-              <button
-                :disabled="index === rules.length - 1"
-                @click="moveRule(index, 1)"
-              >
-                <IconChevronDown :size="15" />
-              </button>
-              <button class="text-error" @click="removeRule(index)">
-                <IconTrash :size="15" />
-              </button>
-            </div>
-
+          </div>
+        </section>
+        <section
+          v-if="tab === 'rules'"
+          class="grid min-w-0 gap-4 rounded-2xl border border-base-content/10 bg-base-200 p-4"
+        >
+          <PolicyRules
+            :lines="rules"
+            :targets="targets"
+            :providers="providerNames"
+            :sub-rules="Object.keys(configData['sub-rules'] ?? {})"
+            @change="syncDocumentData({ ...configData, rules: $event })"
+          />
+          <div class="grid gap-2 border-t border-base-content/10 pt-2">
             <div class="mt-2 flex items-center justify-between">
               <h3 class="font-semibold">{{ t('ruleProviders') }}</h3>
               <div class="flex gap-1">
@@ -1052,7 +1149,6 @@ if (import.meta.client) {
                 >
                 <Button
                   class="btn-ghost btn-xs"
-                  :icon="IconPlus"
                   @click="addResource('rule-provider')"
                   >{{ t('add') }}</Button
                 >
@@ -1065,7 +1161,7 @@ if (import.meta.client) {
             >
               <div class="flex items-center gap-2">
                 <span class="badge badge-ghost badge-sm">{{
-                  provider.behavior || provider.type
+                  provider?.behavior || provider?.type
                 }}</span>
                 <button
                   class="min-w-0 flex-1 truncate text-start font-medium"
@@ -1083,20 +1179,6 @@ if (import.meta.client) {
             </article>
           </div>
         </section>
-      </div>
-
-      <div
-        v-if="diagnostics.length"
-        class="rounded-2xl border border-error/30 bg-error/5 p-4"
-      >
-        <h2 class="mb-2 font-semibold text-error">
-          {{ t('visualEditorDiagnostics') }}
-        </h2>
-        <ul class="space-y-1 text-sm">
-          <li v-for="(item, index) in diagnostics" :key="index">
-            <code>{{ item.path.join('.') }}</code> — {{ item.message }}
-          </li>
-        </ul>
       </div>
     </template>
 
@@ -1217,7 +1299,12 @@ if (import.meta.client) {
       </template>
     </Modal>
 
-    <Modal ref="previewModal" :title="t('visualEditorPreview')">
+    <Modal
+      ref="previewModal"
+      size="xl"
+      :before-close="() => !applying"
+      :title="t('visualEditorPreview')"
+    >
       <template v-if="preview">
         <div class="mb-3 flex flex-wrap gap-2 text-xs">
           <span class="badge badge-ghost"
@@ -1239,6 +1326,26 @@ if (import.meta.client) {
             {{ t('visualEditorConflicts') }}</span
           >
         </div>
+        <div
+          v-for="(item, i) in preview.diagnostics"
+          :key="i"
+          class="mb-2 text-sm break-words whitespace-pre-wrap"
+          :class="item.severity === 'error' ? 'text-error' : 'text-warning'"
+        >
+          <code>{{ item.path.join('.') }}</code> · {{ item.message }}
+        </div>
+        <p v-if="preview.validatedDigest" class="mb-3 text-sm text-success">
+          {{ t('policyVerified') }}
+        </p>
+        <p
+          v-else-if="
+            !preview.conflicts.length &&
+            !preview.diagnostics.some((d) => d.severity === 'error')
+          "
+          class="mb-3 text-sm text-warning"
+        >
+          {{ t('policyUpgrade') }}
+        </p>
         <pre
           class="max-h-[55vh] overflow-auto rounded-xl bg-base-300 p-3 text-xs"
           >{{ preview.composedYaml }}</pre>
@@ -1250,14 +1357,9 @@ if (import.meta.client) {
         <Button
           class="btn-primary btn-sm"
           :loading="applying"
-          :disabled="
-            Boolean(
-              preview?.conflicts.length ||
-              preview?.diagnostics.some((d) => d.severity === 'error'),
-            )
-          "
+          :disabled="!canApply"
           @click="applyChanges"
-          >{{ activeApplyLabel }}</Button
+          ><IconDeviceFloppy :size="16" />{{ activeApplyLabel }}</Button
         >
       </template>
     </Modal>

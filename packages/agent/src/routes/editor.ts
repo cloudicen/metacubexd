@@ -1,9 +1,8 @@
-import type { ConfigPatchV1 } from '@metacubexd/config-editor'
 import type { H3Event, Router } from 'h3'
 import type { ProfileConfigEditor } from '../profile-editor'
 import { assertConfigPatch } from '@metacubexd/config-editor'
 import { defineEventHandler, getRouterParam, readBody } from 'h3'
-import { CONTROL_PREFIX, withControlErrors } from './helpers'
+import { badRequest, CONTROL_PREFIX, withControlErrors } from './helpers'
 
 export function registerEditorRoutes(
   router: Router,
@@ -11,11 +10,17 @@ export function registerEditorRoutes(
 ): void {
   if (!profileEditor) return
 
-  const readEditorPatch = async (event: H3Event): Promise<ConfigPatchV1> => {
-    const body = (await readBody(event)) as { patch?: unknown } | null
+  const readEditorPatch = async (event: H3Event) => {
+    const body = (await readBody(event)) as {
+      patch?: unknown
+      validatedDigest?: unknown
+    } | null
     const patch = body?.patch
     assertConfigPatch(patch)
-    return patch
+    const validatedDigest = body?.validatedDigest
+    if (validatedDigest !== undefined && typeof validatedDigest !== 'string')
+      throw badRequest('Invalid preview digest')
+    return { patch, validatedDigest }
   }
 
   router.get(
@@ -30,7 +35,7 @@ export function registerEditorRoutes(
     defineEventHandler((event) => {
       const id = getRouterParam(event, 'id')!
       return withControlErrors(async () => {
-        const patch = await readEditorPatch(event)
+        const { patch } = await readEditorPatch(event)
         return profileEditor.preview(id, patch)
       })
     }),
@@ -40,8 +45,8 @@ export function registerEditorRoutes(
     defineEventHandler((event) => {
       const id = getRouterParam(event, 'id')!
       return withControlErrors(async () => {
-        const patch = await readEditorPatch(event)
-        return profileEditor.apply(id, patch)
+        const { patch, validatedDigest } = await readEditorPatch(event)
+        return profileEditor.apply(id, patch, validatedDigest)
       })
     }),
   )

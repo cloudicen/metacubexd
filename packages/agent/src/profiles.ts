@@ -426,8 +426,13 @@ export function createProfileStore(opts: ProfileStoreOptions): ProfileStore {
       return (await readState()).activeId
     },
 
-    async setActive(id) {
+    async setActive(id, validatedContent) {
       const { content } = await store.compose(id)
+      if (validatedContent !== undefined && content !== validatedContent) {
+        throw new ProfileInvalidOperationError(
+          'Composed configuration changed after validation. Preview again.',
+        )
+      }
       await writeActive(id, content)
     },
 
@@ -606,6 +611,22 @@ export function createProfileStore(opts: ProfileStoreOptions): ProfileStore {
 
   return {
     ...store,
+    withEditorWrite: (action) =>
+      withProfileWrite(dir, async () => {
+        // The active bytes can differ from a newly composed profile (e.g. a
+        // refreshed subscription or a time-dependent script). Restore exactly
+        // what the running kernel used, without running those transforms again.
+        const state = await readState()
+        const previous = existsSync(activeConfigPath)
+          ? await readFile(activeConfigPath, 'utf8')
+          : undefined
+        return action(store, async () => {
+          if (previous === undefined)
+            await rm(activeConfigPath, { force: true })
+          else await atomicWrite(activeConfigPath, previous)
+          await writeState(state)
+        })
+      }),
     create: (...args) => withProfileWrite(dir, () => store.create(...args)),
     update: (...args) => withProfileWrite(dir, () => store.update(...args)),
     delete: (...args) => withProfileWrite(dir, () => store.delete(...args)),

@@ -59,7 +59,11 @@ beforeEach(() => {
   )
   api.previewProfileEditor.mockImplementation(async (_id, patch) => {
     const result = applyPatch(currentYaml, patch)
-    return { ...snapshot(result.document.yaml), conflicts: result.conflicts }
+    return {
+      ...snapshot(result.document.yaml),
+      conflicts: result.conflicts,
+      validatedDigest: 'verified',
+    }
   })
   api.applyProfileEditor.mockImplementation(async (_id, patch) => {
     currentYaml = applyPatch(currentYaml, patch).document.yaml
@@ -179,6 +183,7 @@ describe('managed DNS settings', () => {
   it('shows the composed preview, including changes from merge/script Profiles', async () => {
     api.previewProfileEditor.mockResolvedValue({
       ...snapshot(),
+      validatedDigest: 'verified',
       composedYaml: 'dns:\n  nameserver: [9.9.9.9]\n',
     })
     const editor = useDnsSettings()
@@ -187,6 +192,16 @@ describe('managed DNS settings', () => {
     await editor.preview()
     expect(editor.previewYaml.value).toContain('9.9.9.9')
     expect(editor.draft.value.nameserver).toEqual(['1.1.1.1'])
+  })
+
+  it('blocks apply when an older agent returns an unverified preview', async () => {
+    api.previewProfileEditor.mockResolvedValue(snapshot())
+    const editor = useDnsSettings()
+    await editor.load()
+    editor.setField('enable', false)
+    expect(await editor.preview()).toBe(false)
+    expect(await editor.save()).toBe(false)
+    expect(api.applyProfileEditor).not.toHaveBeenCalled()
   })
 
   it('blocks editing when no Profile is active or the loaded Profile is no longer active', async () => {

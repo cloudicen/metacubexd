@@ -19,6 +19,12 @@ A modern, beautiful, and fully-featured web dashboard for [Mihomo](https://githu
 
 ---
 
+## Policy editor fork
+
+This branch adds a shared visual and YAML workflow for routing rules, proxy groups and DNS policies. Build the UI and Control Agent together from this branch. The upstream demo and prebuilt images below do not include these changes.
+
+[中文使用指南和隔离部署示例](./docs/policy-editor.zh-CN.md) · [Local trial with Docker Compose](./apps/server/compose.policy.yaml)
+
 ## ⚡ Quick Start
 
 **Just want to try it?** Open **https://d.metacubex.one** and enter your mihomo address + secret.

@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import type { ConfigValue } from '@metacubexd/config-editor'
 import { IconDatabase, IconRefresh } from '@tabler/icons-vue'
 import { toast } from 'vue-sonner'
 import { useControlInfo } from '~/composables/useControlInfo'
@@ -8,33 +7,9 @@ import { useDnsSettings } from '~/composables/useDnsSettings'
 const { t, te } = useI18n()
 const editor = useDnsSettings()
 const { ready } = useControlInfo()
-const lists = [
-  'nameserver',
-  'fallback',
-  'default-nameserver',
-  'proxy-server-nameserver',
-  'direct-nameserver',
-] as const
-const toggles = [
-  'enable',
-  'ipv6',
-  'use-hosts',
-  'use-system-hosts',
-  'respect-rules',
-  'prefer-h3',
-] as const
 const advanced = ref(false)
 const runtimeVisible = ref(false)
 const message = (value: string) => (te(value) ? t(value) : value)
-const fieldLabelKeys: Record<string, string> = {
-  'fake-ip-range': 'dnsFakeIpRange',
-  'use-hosts': 'dnsUseHosts',
-  nameserver: 'dnsNameserver',
-  fallback: 'dnsFallback',
-}
-const fieldLabel = (key: string) =>
-  fieldLabelKeys[key] ? t(fieldLabelKeys[key]) : key
-
 watch(
   ready,
   (value) => {
@@ -46,31 +21,6 @@ onBeforeRouteLeave(
   () => !editor.dirty.value || confirm(t('visualEditorLeaveConfirm')),
 )
 
-function getList(key: string) {
-  const value = editor.draft.value[key]
-  return Array.isArray(value) ? value.join('\n') : ''
-}
-function setList(key: string, event: Event) {
-  const text = (event.target as HTMLTextAreaElement).value
-  editor.setField(
-    key,
-    text
-      .split('\n')
-      .map((line) => line.trim())
-      .filter(Boolean),
-  )
-}
-function setScalar(key: string, event: Event) {
-  const value = (event.target as HTMLInputElement).value
-  editor.setField(key, value === '' ? undefined : value)
-}
-function setToggle(key: string, event: Event) {
-  const value = (event.target as HTMLSelectElement).value
-  editor.setField(key, value === '' ? undefined : value === 'true')
-}
-function toggleValue(value: ConfigValue | undefined) {
-  return typeof value === 'boolean' ? String(value) : ''
-}
 async function reload() {
   if (editor.dirty.value && !confirm(t('visualEditorLeaveConfirm'))) return
   await editor.load()
@@ -151,90 +101,11 @@ async function apply() {
             :disabled="!editor.canEdit.value || !!editor.yamlError.value"
             class="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2"
           >
-            <label class="flex flex-col gap-1 text-sm" for="dns-enhanced-mode">
-              {{ t('dnsEnhancedMode') }}
-              <select
-                id="dns-enhanced-mode"
-                class="select-bordered select w-full select-sm"
-                :value="editor.draft.value['enhanced-mode'] ?? ''"
-                @change="setScalar('enhanced-mode', $event)"
-              >
-                <option value="">{{ t('dnsInherit') }}</option>
-                <option value="redir-host">redir-host</option>
-                <option value="fake-ip">fake-ip</option>
-              </select>
-            </label>
-            <label
-              v-for="key in ['listen', 'fake-ip-range']"
-              :key="key"
-              class="flex flex-col gap-1 text-sm"
-              :for="`dns-${key}`"
-            >
-              <span>
-                {{ fieldLabel(key) }}
-                <span
-                  v-if="fieldLabelKeys[key]"
-                  class="ml-1 font-mono text-xs text-base-content/50"
-                  >{{ key }}</span
-                >
-              </span>
-              <input
-                :id="`dns-${key}`"
-                class="input-bordered input w-full font-mono input-sm"
-                :value="editor.draft.value[key] ?? ''"
-                :placeholder="t('dnsInherit')"
-                @change="setScalar(key, $event)"
-              />
-            </label>
-            <label
-              v-for="key in toggles"
-              :key="key"
-              class="flex flex-col gap-1 text-sm"
-              :for="`dns-${key}`"
-            >
-              <span>
-                {{ fieldLabel(key) }}
-                <span
-                  v-if="fieldLabelKeys[key]"
-                  class="ml-1 font-mono text-xs text-base-content/50"
-                  >{{ key }}</span
-                >
-              </span>
-              <select
-                :id="`dns-${key}`"
-                class="select-bordered select w-full select-sm"
-                :value="toggleValue(editor.draft.value[key])"
-                @change="setToggle(key, $event)"
-              >
-                <option value="">{{ t('dnsInherit') }}</option>
-                <option value="true">true</option>
-                <option value="false">false</option>
-              </select>
-            </label>
-            <label
-              v-for="key in lists"
-              :key="key"
-              class="flex flex-col gap-1 text-sm"
-              :for="`dns-${key}`"
-            >
-              <span>
-                {{ fieldLabel(key) }}
-                <span
-                  v-if="fieldLabelKeys[key]"
-                  class="ml-1 font-mono text-xs text-base-content/50"
-                  >{{ key }}</span
-                >
-              </span>
-              <textarea
-                :id="`dns-${key}`"
-                class="textarea-bordered textarea w-full font-mono text-xs"
-                rows="3"
-                spellcheck="false"
-                :value="getList(key)"
-                :placeholder="t('dnsNameserverPlaceholder')"
-                @change="setList(key, $event)"
-              />
-            </label>
+            <DnsPolicyFields
+              :draft="editor.draft.value"
+              :providers="editor.ruleProviders.value"
+              @change="editor.setField"
+            />
           </fieldset>
 
           <details

@@ -207,14 +207,16 @@ describe('composables/useControlApi methods', () => {
     const patch = { version: 1 as const, baseRevision: 'rev', operations: [] }
     await api.getProfileEditor('id1')
     await api.previewProfileEditor('id1', patch)
-    await api.applyProfileEditor('id1', patch)
+    await api.applyProfileEditor('id1', patch, 'reviewed')
     await api.resetProfileEditorOverlay('id1')
     expect(get).toHaveBeenCalledWith('profiles/id1/editor')
     expect(post).toHaveBeenCalledWith('profiles/id1/editor/preview', {
       json: { patch },
+      timeout: 330_000,
     })
     expect(put).toHaveBeenCalledWith('profiles/id1/editor', {
-      json: { patch },
+      json: { patch, validatedDigest: 'reviewed' },
+      retry: 0,
       timeout: 360_000,
     })
     expect(del).toHaveBeenCalledWith('profiles/id1/editor/overlay', {

@@ -154,12 +154,20 @@ export function useControlApi() {
       client.get(`profiles/${id}/editor`).json<ProfileEditorSnapshot>(),
     previewProfileEditor: (id: string, patch: ConfigPatchV1) =>
       client
-        .post(`profiles/${id}/editor/preview`, { json: { patch } })
+        .post(`profiles/${id}/editor/preview`, {
+          json: { patch },
+          timeout: PROFILE_VALIDATE_TIMEOUT,
+        })
         .json<ProfileEditorPreview>(),
-    applyProfileEditor: (id: string, patch: ConfigPatchV1) =>
+    applyProfileEditor: (
+      id: string,
+      patch: ConfigPatchV1,
+      validatedDigest?: string,
+    ) =>
       client
         .put(`profiles/${id}/editor`, {
-          json: { patch },
+          json: { patch, validatedDigest },
+          retry: 0,
           timeout: PROFILE_ACTIVATE_TIMEOUT,
         })
         .json<{

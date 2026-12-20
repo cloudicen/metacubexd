@@ -9,6 +9,7 @@ import type {
   ProfileMeta,
   ProfileStore,
 } from './types'
+import { createHash } from 'node:crypto'
 import {
   applyPatch,
   diffDocument,
@@ -41,6 +42,7 @@ export interface ProfileEditorSnapshot {
 
 export interface ProfileEditorPreview extends ProfileEditorSnapshot {
   patch: ConfigPatchV1
+  validatedDigest?: string
 }
 
 export interface ProfileEditorApplyResult {
@@ -53,7 +55,11 @@ export interface ProfileEditorApplyResult {
 export interface ProfileConfigEditor {
   open: (id: string) => Promise<ProfileEditorSnapshot>
   preview: (id: string, patch: ConfigPatchV1) => Promise<ProfileEditorPreview>
-  apply: (id: string, patch: ConfigPatchV1) => Promise<ProfileEditorApplyResult>
+  apply: (
+    id: string,
+    patch: ConfigPatchV1,
+    validatedDigest?: string,
+  ) => Promise<ProfileEditorApplyResult>
   resetManagedOverlay: (id: string) => Promise<KernelState | undefined>
 }
 
@@ -118,10 +124,9 @@ export function createProfileConfigEditor(
       ? applyPatch(baseDocument, storedPatch)
       : { document: baseDocument, conflicts: [], applied: 0 }
     return {
-      list,
+      activeId: await profiles.getActiveId(),
       profile,
       baseYaml,
-      baseDocument,
       overlay,
       overlayContent,
       editableDocument: patched.document,
@@ -166,15 +171,52 @@ export function createProfileConfigEditor(
       state.baseYaml,
       applied.document.yaml,
     )
+    const diagnostics = [...applied.document.diagnostics]
+    if (
+      !conflicts.length &&
+      !diagnostics.some((item) => item.severity === 'error')
+    ) {
+      if (composed.content !== applied.document.yaml) {
+        // Scripts and merges may introduce a bad DNS policy or group cycle.
+        for (const item of openDocument(composed.content).diagnostics) {
+          if (item.severity === 'error')
+            diagnostics.push({ ...item, path: ['composed', ...item.path] })
+        }
+      }
+    }
+    let validatedDigest: string | undefined
+    if (
+      !conflicts.length &&
+      !diagnostics.some((item) => item.severity === 'error')
+    ) {
+      const validation = await validateCandidateYaml(
+        homeDir,
+        supervisor,
+        composed.content,
+        `.editor-${id}-`,
+      )
+      if (validation.valid)
+        validatedDigest = createHash('sha256')
+          .update(JSON.stringify([id, state.activeId, composed.content]))
+          .digest('hex')
+      else
+        diagnostics.push({
+          code: 'kernel-validation',
+          severity: 'error',
+          path: ['mihomo', '-t'],
+          message: validation.message || 'Mihomo rejected the configuration',
+        })
+    }
     return {
+      validatedDigest,
       profile: state.profile,
-      active: (await profiles.getActiveId()) === id,
+      active: state.activeId === id,
       revision: applied.document.revision,
       editableYaml: applied.document.yaml,
       composedYaml: composed.content,
       schemaVersion: SCHEMA_VERSION,
       composition: composed.composition,
-      diagnostics: applied.document.diagnostics,
+      diagnostics,
       conflicts,
       patch: composed.cumulative,
     }
@@ -198,7 +240,7 @@ export function createProfileConfigEditor(
     }
     return {
       profile: state.profile,
-      active: (await profiles.getActiveId()) === id,
+      active: state.activeId === id,
       revision: state.editableDocument.revision,
       editableYaml: state.editableDocument.yaml,
       composedYaml,
@@ -220,6 +262,7 @@ export function createProfileConfigEditor(
   async function apply(
     id: string,
     patch: ConfigPatchV1,
+    validatedDigest?: string,
   ): Promise<ProfileEditorApplyResult> {
     const before = await editableState(id)
     const result = await buildPreviewFromState(id, before, patch)
@@ -229,101 +272,131 @@ export function createProfileConfigEditor(
     const errors = result.diagnostics.filter(
       (diagnostic) => diagnostic.severity === 'error',
     )
-    if (errors.length) throw new ProfileEditorValidationError(errors)
-
-    const validation = await validateCandidateYaml(
-      homeDir,
-      supervisor,
-      result.composedYaml,
-      `.editor-${id}-`,
+    if (errors.length)
+      throw new ProfileEditorValidationError(errors, errors[0]?.message)
+    if (
+      !result.validatedDigest ||
+      (validatedDigest !== undefined &&
+        validatedDigest !== result.validatedDigest)
     )
-    if (!validation.valid) {
-      throw new ProfileEditorValidationError([], validation.message)
-    }
-
-    // Detect concurrent base-profile edits or background refreshes that landed
-    // while `mihomo -t` was validating so we never clobber newer data.
-    const latestBaseYaml = await profiles.read(id)
-    if (latestBaseYaml !== before.baseYaml) {
       throw new ProfileEditorConflictError([])
-    }
 
-    const previousActiveId = await profiles.getActiveId()
-    const originalProfileContent = before.baseYaml
-    const originalOverlayContent = before.overlayContent
-    let createdOverlayId: string | undefined
-    try {
-      if (before.profile.type === 'remote') {
-        const content = visualPatchContent(result.patch)
-        if (before.overlay) {
-          await profiles.update(before.overlay.id, {
-            content,
-            editorStatus: 'clean',
-          })
-        } else {
-          const created = await profiles.create({
-            name: visualOverlayName(before.profile.name),
-            type: 'merge',
-            content,
-            baseProfileId: id,
-            managedBy: 'visual-editor',
-            editorStatus: 'clean',
-          })
-          createdOverlayId = created.id
-        }
-        await profiles.update(id, { editorStatus: 'clean' })
-      } else {
-        await profiles.update(id, { content: result.editableYaml })
+    const commit = async (
+      store: ProfileStore,
+      restoreActive: () => Promise<void>,
+    ) => {
+      const overlay = findManagedOverlay(await store.list(), id)
+      if (
+        (await store.read(id)) !== before.baseYaml ||
+        overlay?.id !== before.overlay?.id ||
+        (overlay && (await store.read(overlay.id)) !== before.overlayContent) ||
+        (await store.getActiveId()) !== before.activeId
+      ) {
+        throw new ProfileEditorConflictError([])
       }
-
-      await profiles.setActive(id)
-      const kernel = await supervisor.restart()
-      // Real MihomoSupervisor.restart() resolves with status:'errored' when the
-      // kernel fails to start rather than rejecting — treat that as a failed
-      // activation so we roll back to the previous working config.
-      if (kernel.status === 'errored') {
-        throw new Error(
-          kernel.lastError ||
-            'kernel failed to restart after applying profile changes',
-        )
-      }
-      const profile = await findProfile(id)
-      return {
-        profile,
-        activeId: id,
-        revision: result.revision,
-        kernel,
-      }
-    } catch (error) {
-      // Restore every persisted input before restoring the running profile.
-      if (before.profile.type === 'remote') {
-        if (before.overlay && originalOverlayContent !== undefined) {
-          await profiles
-            .update(before.overlay.id, {
-              content: originalOverlayContent,
-              editorStatus: before.overlay.editorStatus ?? null,
+      let activationAttempted = false
+      let restartAttempted = false
+      const originalProfileContent = before.baseYaml
+      const originalOverlayContent = before.overlayContent
+      let createdOverlayId: string | undefined
+      try {
+        if (before.profile.type === 'remote') {
+          const content = visualPatchContent(result.patch)
+          if (before.overlay) {
+            await store.update(before.overlay.id, {
+              content,
+              editorStatus: 'clean',
             })
-            .catch(() => {})
-        } else if (createdOverlayId) {
-          await profiles.delete(createdOverlayId).catch(() => {})
+          } else {
+            const created = await store.create({
+              name: visualOverlayName(before.profile.name),
+              type: 'merge',
+              content,
+              baseProfileId: id,
+              managedBy: 'visual-editor',
+              editorStatus: 'clean',
+            })
+            createdOverlayId = created.id
+          }
+          await store.update(id, { editorStatus: 'clean' })
+        } else {
+          await store.update(id, { content: result.editableYaml })
         }
-      } else {
-        await profiles
-          .update(id, { content: originalProfileContent })
-          .catch(() => {})
+
+        activationAttempted = true
+        await store.setActive(id, result.composedYaml)
+        restartAttempted = true
+        const kernel = await supervisor.restart()
+        // Real MihomoSupervisor.restart() resolves with status:'errored' when the
+        // kernel fails to start rather than rejecting — treat that as a failed
+        // activation so we roll back to the previous working config.
+        if (kernel.status !== 'running') {
+          throw new Error(
+            kernel.lastError ||
+              'kernel failed to restart after applying profile changes',
+          )
+        }
+        const profile = await findProfile(id)
+        return {
+          profile,
+          activeId: id,
+          revision: result.revision,
+          kernel,
+        }
+      } catch (error) {
+        const failures: unknown[] = []
+        async function recover(action: () => Promise<unknown>) {
+          try {
+            await action()
+          } catch (cause) {
+            failures.push(cause)
+          }
+        }
+        if (before.profile.type === 'remote') {
+          const original = before.overlay
+          if (original && originalOverlayContent !== undefined) {
+            await recover(() =>
+              store.update(original.id, {
+                content: originalOverlayContent,
+                editorStatus: original.editorStatus ?? null,
+              }),
+            )
+          } else if (createdOverlayId) {
+            const created = createdOverlayId
+            await recover(() => store.delete(created))
+          }
+          await recover(() =>
+            store.update(id, {
+              editorStatus: before.profile.editorStatus ?? null,
+            }),
+          )
+        } else {
+          await recover(() =>
+            store.update(id, { content: originalProfileContent }),
+          )
+        }
+        if (activationAttempted) {
+          await recover(async () => {
+            await restoreActive()
+            if (!restartAttempted) return
+            const recovered = await supervisor.restart()
+            if (recovered.status !== 'running')
+              throw new Error(recovered.lastError || recovered.status)
+          })
+        }
+        if (failures.length)
+          throw new ProfileEditorValidationError(
+            [],
+            `${String(error)}. Rollback failed: ${failures.map(String).join(', ')}`,
+          )
+        throw error
       }
-      await profiles
-        .update(id, { editorStatus: before.profile.editorStatus ?? null })
-        .catch(() => {})
-      if (previousActiveId) {
-        await profiles.setActive(previousActiveId).catch(() => {})
-        await supervisor.restart().catch(() => {})
-      } else {
-        await profiles.resetActive().catch(() => {})
-        await supervisor.restart().catch(() => {})
-      }
-      throw error
     }
+    if (profiles.withEditorWrite) return profiles.withEditorWrite(commit)
+    const previous = await profiles.getActiveId()
+    return commit(profiles, () =>
+      previous ? profiles.setActive(previous) : profiles.resetActive(),
+    )
   }
 
   async function resetManagedOverlay(

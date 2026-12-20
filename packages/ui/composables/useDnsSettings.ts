@@ -34,6 +34,7 @@ export function useDnsSettings() {
   const yaml = ref('')
   const yamlError = ref('')
   const operationError = ref('')
+  let validatedDigest: string | undefined
   const previewYaml = ref<string | null>(null)
   const previewing = ref(false)
   const runtimeYaml = ref<string | null>(null)
@@ -163,9 +164,16 @@ export function useDnsSettings() {
         return false
       }
       if (result.diagnostics.some((item) => item.severity === 'error')) {
-        operationError.value = 'dnsValidationFailed'
+        operationError.value =
+          result.diagnostics.find((item) => item.severity === 'error')
+            ?.message || 'dnsValidationFailed'
         return false
       }
+      if (!result.validatedDigest) {
+        operationError.value = 'policyUpgrade'
+        return false
+      }
+      validatedDigest = result.validatedDigest
       previewYaml.value = dnsYaml(openDocument(result.composedYaml).data.dns)
       return true
     } catch (error) {
@@ -193,7 +201,7 @@ export function useDnsSettings() {
         previewYaml.value = null
         return false
       }
-      const result = await session.save()
+      const result = await session.save(validatedDigest)
       if (result !== 'saved' && result !== 'unchanged') {
         if (result === 'conflict') state.value = 'conflict'
         operationError.value =
@@ -239,6 +247,9 @@ export function useDnsSettings() {
     refreshFailed,
     applying,
     profileName: computed(() => session.snapshot.value?.profile.name ?? ''),
+    ruleProviders: computed(() =>
+      Object.keys(session.data.value?.['rule-providers'] ?? {}),
+    ),
     diagnostics: session.diagnostics,
     errorMessage: session.errorMessage,
     fullEditorPath: session.fullEditorPath,

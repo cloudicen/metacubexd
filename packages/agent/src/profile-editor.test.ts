@@ -57,8 +57,13 @@ describe('profile config editor', () => {
     const preview = await editor.preview('local', patch)
     expect(preview.editableYaml).toContain('type: reject')
     expect(preview.editableYaml).toContain('type: fallback')
+    expect(preview.validatedDigest).toMatch(/^[a-f0-9]{64}$/)
+    expect(sup.validate).toHaveBeenCalledTimes(1)
+    expect(sup.restart).not.toHaveBeenCalled()
+    expect(await profiles.read('local')).toBe(opened.editableYaml)
 
-    const result = await editor.apply('local', patch)
+    const result = await editor.apply('local', patch, preview.validatedDigest)
+    expect(sup.validate).toHaveBeenCalledTimes(2)
     expect(result.activeId).toBe('local')
     expect(await profiles.read('local')).toContain('type: reject')
     expect(await profiles.read('local')).toContain('type: fallback')
@@ -174,6 +179,14 @@ describe('profile config editor', () => {
     })
     const opened = await editor.open('local')
 
+    const rejected = await editor.preview(
+      'local',
+      diffDocument(opened.editableYaml, 'mode: global\n'),
+    )
+    expect(rejected.validatedDigest).toBeUndefined()
+    expect(rejected.diagnostics).toMatchObject([
+      { code: 'kernel-validation', severity: 'error' },
+    ])
     await expect(
       editor.apply(
         'local',
@@ -277,5 +290,94 @@ describe('profile config editor', () => {
     ).rejects.toThrow('ready timeout')
     expect(await profiles.read('local')).toBe('mode: rule\n')
     expect(readFileSync(activeConfigPath, 'utf8')).toBe('mode: rule\n')
+  })
+})
+
+describe('preflight consistency', () => {
+  async function setup() {
+    const homeDir = mkdtempSync(join(tmpdir(), 'mcxd-preflight-'))
+    const activeConfigPath = join(homeDir, 'active.yaml')
+    const profiles = createProfileStore({
+      dir: join(homeDir, 'profiles'),
+      activeConfigPath,
+    })
+    const { id } = await profiles.create({
+      name: 'base',
+      content: 'mode: rule\n',
+    })
+    await profiles.setActive(id)
+    const sup = supervisor()
+    const editor = createProfileConfigEditor({
+      profiles,
+      supervisor: sup,
+      homeDir,
+    })
+    const patch = diffDocument('mode: rule\n', 'mode: global\n')
+    return { editor, profiles, sup, id, patch, activeConfigPath }
+  }
+
+  it('blocks invalid composed DNS before calling the kernel', async () => {
+    const { editor, profiles, sup, id, patch } = await setup()
+    await profiles.create({
+      name: 'override',
+      type: 'merge',
+      content: 'dns: {fake-ip-range: 192.0.2.1/40}\n',
+    })
+    const preview = await editor.preview(id, patch)
+    expect(preview.diagnostics).toMatchObject([
+      { path: ['composed', 'dns', 'fake-ip-range'] },
+    ])
+    await expect(editor.apply(id, patch)).rejects.toThrow('IPv4')
+    expect(sup.validate).not.toHaveBeenCalled()
+    expect(sup.restart).not.toHaveBeenCalled()
+  })
+
+  it('rejects a changed override after preview even if the new configuration is valid', async () => {
+    const { editor, profiles, sup, id, patch } = await setup()
+    const { validatedDigest } = await editor.preview(id, patch)
+    await profiles.create({
+      name: 'override',
+      type: 'merge',
+      content: 'dns: {enable: false}\n',
+    })
+    await expect(editor.apply(id, patch, validatedDigest)).rejects.toThrow(
+      'conflict',
+    )
+    expect(await profiles.read(id)).toBe('mode: rule\n')
+    expect(sup.restart).not.toHaveBeenCalled()
+  })
+
+  it('does not activate a different composition if an override changes during the native check', async () => {
+    const { editor, profiles, sup, id, patch, activeConfigPath } = await setup()
+    vi.mocked(sup.validate).mockImplementationOnce(async () => {
+      await profiles.create({
+        name: 'override',
+        type: 'merge',
+        content: 'dns: {enable: false}\n',
+      })
+      return { valid: true, message: 'ok' }
+    })
+    await expect(editor.apply(id, patch)).rejects.toThrow(
+      'changed after validation',
+    )
+    expect(await profiles.read(id)).toBe('mode: rule\n')
+    expect(readFileSync(activeConfigPath, 'utf8')).toBe('mode: rule\n')
+    expect(sup.restart).not.toHaveBeenCalled()
+  })
+
+  it('restores the running bytes even if the stored profile had already changed', async () => {
+    const { editor, profiles, sup, id, activeConfigPath } = await setup()
+    await profiles.update(id, { content: 'mode: direct\n' })
+    vi.mocked(sup.restart).mockResolvedValueOnce({
+      ...state(),
+      status: 'errored',
+      lastError: 'not ready',
+    })
+    await expect(
+      editor.apply(id, diffDocument('mode: direct\n', 'mode: global\n')),
+    ).rejects.toThrow('not ready')
+    expect(readFileSync(activeConfigPath, 'utf8')).toBe('mode: rule\n')
+    expect(await profiles.read(id)).toBe('mode: direct\n')
+    expect(sup.restart).toHaveBeenCalledTimes(2)
   })
 })

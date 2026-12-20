@@ -77,6 +77,7 @@ export interface ProfileEditorSnapshot {
 }
 
 export interface ProfileEditorPreview extends ProfileEditorSnapshot {
+  validatedDigest?: string
   patch: import('@metacubexd/config-editor').ConfigPatchV1
 }
 export interface ControlInfo {
@@ -152,13 +153,15 @@ export interface BackupScheduleStatus {
   history: string[]
 }
 
-export type BackupScheduleInput = { enabled: false } | {
-  enabled: true
-  intervalHours: number
-  retention: number
-  webdav: WebdavCredentials
-  uiSettings?: unknown
-}
+export type BackupScheduleInput =
+  | { enabled: false }
+  | {
+      enabled: true
+      intervalHours: number
+      retention: number
+      webdav: WebdavCredentials
+      uiSettings?: unknown
+    }
 
 export interface WebdavBackupResult {
   ok: boolean

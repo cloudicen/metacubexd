@@ -163,7 +163,14 @@ export interface ProfileStore {
   importFromUrl: (url: string, name?: string) => Promise<ProfileMeta> // UA 'clash.meta'
   refresh: (id: string) => Promise<ProfileMeta> // re-fetch a remote profile in place
   getActiveId: () => Promise<string | undefined>
-  setActive: (id: string) => Promise<void> // compose + write activeConfigPath
+  // Hold the store's write queue across the editor's commit and recovery.
+  withEditorWrite?: <T>(
+    action: (
+      store: ProfileStore,
+      restoreActive: () => Promise<void>,
+    ) => Promise<T>,
+  ) => Promise<T>
+  setActive: (id: string, validatedContent?: string) => Promise<void> // compose + write activeConfigPath
   // Commit previously validated content only if the same profile is still
   // active and its composition has not changed while validation was running.
   setActiveIfCurrent: (id: string, validatedContent: string) => Promise<boolean>

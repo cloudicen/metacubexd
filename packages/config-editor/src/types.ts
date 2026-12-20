@@ -16,6 +16,10 @@ export interface ConfigDiagnostic {
     | 'missing-type'
     | 'missing-reference'
     | 'invalid-rule'
+    | 'invalid-dns'
+    | 'invalid-group'
+    | 'empty-config'
+    | 'kernel-validation'
   message: string
   severity: 'error' | 'warning'
 }

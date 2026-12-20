@@ -1,4 +1,5 @@
 import { defineEventHandler, setHeader } from 'h3'
+import { gatewayMode } from '../lib/gateway'
 import { serverEnv } from '../lib/supervisor'
 
 // Runtime dashboard config, served to the SPA as `window.__METACUBEXD_CONFIG__`
@@ -22,5 +23,5 @@ export default defineEventHandler((event) => {
   setHeader(event, 'content-type', 'text/javascript; charset=utf-8')
   // Never cache: injected tokens must track the environment across restarts.
   setHeader(event, 'cache-control', 'no-store')
-  return `window.__METACUBEXD_CONFIG__ = ${JSON.stringify(config)}\n`
+  return `window.__METACUBEXD_CONFIG__ = ${JSON.stringify(gatewayMode() ? { gateway: true } : config)}\n`
 })

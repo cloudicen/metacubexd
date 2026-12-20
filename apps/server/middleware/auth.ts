@@ -1,5 +1,6 @@
 import { isControlTokenValid } from '@metacubexd/agent'
 import { createError, defineEventHandler, getQuery, getRequestHeader } from 'h3'
+import { gatewayMode } from '../lib/gateway'
 import { serverEnv } from '../lib/supervisor'
 
 const CONTROL_PREFIX = '/api/control'
@@ -46,6 +47,13 @@ export function isAuthorized(input: AuthInput): AuthResult {
 }
 
 export default defineEventHandler((event) => {
+  if (gatewayMode() && event.path.startsWith(CONTROL_PREFIX)) {
+    // The Unix worker authenticates individual operators. Never authorize
+    // legacy control actions with a gateway token or accept tokens in URLs.
+    if (!event.path.startsWith('/api/control/gateway/'))
+      throw createError({ statusCode: 404 })
+    return
+  }
   const rawQueryToken = getQuery(event).token
   const result = isAuthorized({
     path: event.path.split('?')[0] ?? event.path,

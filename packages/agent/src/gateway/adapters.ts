@@ -1,0 +1,569 @@
+import type { Network } from '@metacubexd/config-editor'
+import type { Adapter, Snapshot } from './engine'
+import { execFile } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { Resolver } from 'node:dns/promises'
+import {
+  closeSync,
+  constants,
+  cpSync,
+  existsSync,
+  fchmodSync,
+  fchownSync,
+  fsyncSync,
+  lstatSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { promisify } from 'node:util'
+import { openDocument, splitRuleFields } from '@metacubexd/config-editor'
+import { parse } from 'yaml'
+import { compareScripts, readNetwork } from './network'
+import { ensure, sha } from './policy'
+
+const exec = promisify(execFile)
+export function atomic(path: string, expected: string, raw: string) {
+  const dir = dirname(path)
+  const st = lstatSync(path)
+  ensure(
+    st.isFile() && st.nlink === 1 && path === realpathSync(path),
+    '不允许链接或路径重定向',
+  )
+  const prev = readFileSync(path, 'utf8')
+  if (prev === raw) return
+  ensure(prev === expected, '外部修改冲突')
+  const temp = join(dir, `.gateway-${randomUUID()}`)
+  const fd = openSync(
+    temp,
+    constants.O_EXCL |
+      constants.O_CREAT |
+      constants.O_WRONLY |
+      constants.O_NOFOLLOW,
+    0o600,
+  )
+  try {
+    writeFileSync(fd, raw)
+    if (st.uid !== process.getuid?.() || st.gid !== process.getgid?.())
+      fchownSync(fd, st.uid, st.gid)
+    fchmodSync(fd, st.mode & 0o777)
+    fsyncSync(fd)
+    ensure(
+      lstatSync(path).ino === st.ino && readFileSync(path, 'utf8') === expected,
+      '外部修改冲突',
+    )
+    renameSync(temp, path)
+    const parent = openSync(dir, 'r')
+    try {
+      fsyncSync(parent)
+    } finally {
+      closeSync(parent)
+    }
+  } finally {
+    closeSync(fd)
+    rmSync(temp, { force: true })
+  }
+}
+
+export const sampleNetwork: Network = {
+  tproxy: 7894,
+  outbound: 666,
+  redirect: 233,
+  lookup: 100,
+  localDevice: 'eth0',
+  familyTable: 110,
+  familyPriority: 32756,
+  proxyPriority: 32761,
+  dns: 9053,
+  wgPorts: [42001, 42002, 42003],
+  wgBypass: [42001, 42002, 42003],
+  management: 'wg0',
+  familyPaths: ['wg2', 'wg1'],
+  privateBypass: true,
+  neighbors: 2,
+  chains: ['prerouting', 'clash_tproxy', 'output', 'forward'],
+  ipv6Covered: false,
+}
+export const sample = JSON.stringify(
+  {
+    mode: 'rule',
+    'interface-name': 'eth0',
+    'routing-mark': 666,
+    'tproxy-port': 7894,
+    'mixed-port': 7892,
+    dns: {
+      enable: true,
+      listen: '127.0.0.1:9053',
+      'enhanced-mode': 'redir-host',
+      nameserver: ['1.1.1.1'],
+    },
+    'proxy-groups': [
+      { name: '出口', type: 'select', proxies: ['DIRECT', 'REJECT'] },
+    ],
+    rules: ['DOMAIN-SUFFIX,example.org,出口', 'MATCH,DIRECT'],
+  },
+  null,
+  2,
+)
+export class Lab implements Adapter {
+  mode = 'lab' as const
+  network = structuredClone(sampleNetwork)
+  identity = 'local-lab'
+  path: string
+  fault = ''
+  constructor(
+    public dir: string,
+    public watchReady = () => true,
+  ) {
+    this.path = join(realpathSync(dir), 'lab.yaml')
+    if (!existsSync(this.path))
+      writeFileSync(this.path, sample, { flag: 'wx', mode: 0o600 })
+  }
+  async inspect(): Promise<Snapshot> {
+    return {
+      raw: readFileSync(this.path, 'utf8'),
+      identity: this.identity,
+      version: '模拟内核',
+      network: structuredClone(this.network),
+      scriptNotes: ['模拟样本无外部脚本，未执行任何主机命令'],
+      fingerprint: 'lab',
+      selections: {},
+      issues: [],
+    }
+  }
+  async validate(_s: Snapshot, raw: string) {
+    const bin = process.env.MCXD_LAB_MIHOMO
+    if (!bin) return ['本地模拟 · 未调用生产内核']
+    const dir = mkdtempSync(join(tmpdir(), 'mcxd-test-'))
+    try {
+      const path = join(dir, 'config.yaml')
+      writeFileSync(path, raw)
+      await exec(bin, ['-t', '-d', dir, '-f', path], { timeout: 7500 })
+      return ['本机测试内核 -t']
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+  async replace(id: string, expected: string, raw: string) {
+    ensure(id === this.identity, '容器身份改变')
+    atomic(this.path, expected, raw)
+  }
+  async reload(_raw: string, _selections?: Record<string, string>) {
+    if (this.fault === 'reload') {
+      this.fault = ''
+      throw new Error('Lab fault injection')
+    }
+  }
+  async verify(raw: string) {
+    ensure(readFileSync(this.path, 'utf8') === raw, '实际文件不匹配')
+    if (this.fault === 'probe') {
+      this.fault = ''
+      throw new Error('Lab fault injection')
+    }
+  }
+  async experiment(_before: Network, after: Network) {
+    this.network = structuredClone(after)
+    if (this.fault === 'after-network') throw new Error('Lab fault injection')
+  }
+  async restoreExperiment(n: Network) {
+    this.network = structuredClone(n)
+  }
+}
+
+const run = async (command: string, ...args: string[]) =>
+  (
+    await exec(command, args, {
+      timeout: 12000,
+      maxBuffer: 4 * 1024 * 1024,
+      env: {
+        PATH: '/usr/sbin:/usr/bin:/sbin:/bin',
+        LANG: 'C',
+        HOME: '/nonexistent',
+      },
+    })
+  ).stdout.trim()
+const docker = (...args: string[]) =>
+  run('docker', '--host', 'unix:///var/run/docker.sock', ...args)
+const inside = '/root/.config/mihomo'
+const path = `${inside}/config.yaml`
+const dev = (s: string) => s.match(/\bdev (\S+)/)?.[1] ?? ''
+const digestNft = (s: string) =>
+  s.replace(/counter packets \d+ bytes \d+/g, 'counter')
+const env = process.env
+function checkedTree(dir: string) {
+  const files: string[] = []
+  function walk(p: string) {
+    const st = lstatSync(p)
+    ensure(
+      !st.isSymbolicLink() &&
+        (st.isDirectory() || st.isFile()) &&
+        !(st.mode & 0o022),
+      '依赖路径或权限异常',
+    )
+    if (st.isDirectory())
+      for (const name of readdirSync(p).sort()) walk(join(p, name))
+    else if (!p.endsWith('/cache.db') && !p.endsWith('/config.yaml'))
+      files.push(`${p}:${sha(readFileSync(p).toString('base64'))}`)
+  }
+  walk(dir)
+  return sha(JSON.stringify(files))
+}
+
+export function localController(port: number, secret: string) {
+  return async (suffix: string, body?: unknown) => {
+    const res = await fetch(`http://127.0.0.1:${port}${suffix}`, {
+      method: body ? 'PUT' : 'GET',
+      redirect: 'error',
+      signal: AbortSignal.timeout(5000),
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${secret}`,
+      },
+      body: body ? JSON.stringify(body) : undefined,
+    })
+    ensure(res.ok, 'Mihomo API 异常')
+    return res.status === 204 ? {} : ((await res.json()) as Record<string, any>)
+  }
+}
+export class LinuxHost implements Adapter {
+  mode: 'policy' | 'read-only'
+  private dir: string
+  private file: string
+  private aghFile: string
+  private apiPort: number
+  private api: ReturnType<typeof localController>
+  constructor(public watchReady: () => boolean) {
+    this.mode = env.MCXD_MODE === 'policy' ? 'policy' : 'read-only'
+    ensure(env.MCXD_MOUNT && env.MCXD_AGH, '未指定主机配置路径')
+    this.dir = env.MCXD_MOUNT
+    this.aghFile = env.MCXD_AGH
+    this.file = join(this.dir, 'config.yaml')
+    this.apiPort = Number(env.MCXD_PORT ?? 9090)
+    this.api = localController(this.apiPort, env.MCXD_SECRET ?? '')
+    ensure(
+      process.platform === 'linux' &&
+        this.dir === realpathSync(this.dir) &&
+        this.aghFile === realpathSync(this.aghFile) &&
+        realpathSync(this.file) === this.file,
+      '主机路径异常',
+    )
+  }
+  private async binding() {
+    const item = JSON.parse(
+      await docker('inspect', '--type', 'container', 'clash-meta'),
+    )[0]
+    const mount = item.Mounts.find(
+      (m: { Destination: string }) => m.Destination === inside,
+    )
+    ensure(
+      item.State.Running &&
+        item.HostConfig.NetworkMode === 'host' &&
+        mount?.Type === 'bind' &&
+        mount.Source === this.dir &&
+        !item.Mounts.some((m: { Destination: string }) =>
+          m.Destination.startsWith(`${inside}/`),
+        ),
+      '容器或挂载不匹配',
+    )
+    const identity = sha(
+      JSON.stringify([
+        item.Id,
+        item.Image,
+        item.Path,
+        item.Args,
+        mount.Source,
+        item.State.StartedAt,
+      ]),
+    )
+    return {
+      identity,
+      image: String(item.Image),
+      args: item.Args as string[],
+      bin: String(item.Path),
+    }
+  }
+  private async network() {
+    const query = (...args: string[]) =>
+      run('ip', '-4', 'route', 'get', ...args)
+        .then(dev)
+        .catch(() => '')
+    const [nft, rules, local, management, a, b, neighbors, ports] =
+      await Promise.all([
+        run('nft', '-n', 'list', 'table', 'ip', 'clash'),
+        run('ip', '-4', 'rule', 'show'),
+        run('ip', '-4', 'route', 'show', 'table', '100'),
+        query(env.MCXD_ADMIN_IP ?? ''),
+        query(
+          env.MCXD_HOME_B ?? '',
+          'from',
+          env.MCXD_HOME_A ?? '',
+          'iif',
+          'wg1',
+        ),
+        query(
+          env.MCXD_HOME_A ?? '',
+          'from',
+          env.MCXD_HOME_B ?? '',
+          'iif',
+          'wg2',
+        ),
+        docker('exec', 'bird', 'birdc', 'show', 'ospf', 'neighbors').catch(
+          () => '',
+        ),
+        Promise.all(
+          ['wg0', 'wg1', 'wg2'].map((i) =>
+            run('wg', 'show', i, 'listen-port')
+              .then(Number)
+              .catch(() => 0),
+          ),
+        ),
+      ])
+    const agh = parse(readFileSync(this.aghFile, 'utf8'))
+    const upstream = (agh?.dns?.upstream_dns ?? []).filter(
+      (v: string) => !v.trim().startsWith('#') && v.trim(),
+    )
+    const dns =
+      upstream.length === 1
+        ? Number(
+            upstream[0].match(/^(?:localhost|127\.0\.0\.1):(\d+)$/)?.[1],
+          ) || 0
+        : 0
+    const network = readNetwork(nft, rules, local, {
+      management,
+      familyPaths: [a, b],
+      neighbors: neighbors
+        ? (neighbors.match(/\bFull\/PtP\b/gi) ?? []).length
+        : null,
+      wgPorts: ports,
+      dns,
+    })
+    return {
+      network,
+      nft,
+      signature: sha([digestNft(nft), rules, local].join('\n')),
+    }
+  }
+  async inspect(): Promise<Snapshot> {
+    const [{ identity, bin, args }, live, config, version, proxy] =
+      await Promise.all([
+        this.binding(),
+        this.network(),
+        this.api('/configs'),
+        this.api('/version'),
+        this.api('/proxies'),
+      ])
+    const raw = readFileSync(this.file, 'utf8')
+    const data = openDocument(raw).data
+    const issues: string[] = []
+    let files = ''
+    try {
+      files = checkedTree(this.dir)
+    } catch {
+      issues.push('配置树存在链接、特殊文件或过宽的写权限')
+    }
+    if (
+      !env.MCXD_SECRET ||
+      data.secret !== env.MCXD_SECRET ||
+      !env.MCXD_APPROVED ||
+      env.MCXD_APPROVED !== identity
+    )
+      issues.push('尚未核实控制密钥及固定容器身份')
+    if (
+      !/^\/(?:usr\/local\/)?bin\/mihomo$/.test(bin) ||
+      args.some(
+        (arg, i) =>
+          !(
+            (arg === '-d' && args[i + 1] === inside) ||
+            (arg === inside && args[i - 1] === '-d') ||
+            (arg === '-f' && args[i + 1] === path) ||
+            (arg === path && args[i - 1] === '-f')
+          ),
+      )
+    )
+      issues.push('内核启动参数尚未适配')
+    if (
+      (data['external-controller'] as string)?.split(':').pop() !==
+      String(this.apiPort)
+    )
+      issues.push('控制端口与已登记地址不一致')
+    if (
+      [
+        'mode',
+        'routing-mark',
+        'tproxy-port',
+        'interface-name',
+        'mixed-port',
+      ].some((k) => config[k] !== data[k])
+    )
+      issues.push('控制器与配置文件关键字段不一致')
+    if (!/^v?1\.19\.32(?:\b|$)/.test(version.version))
+      issues.push('内核版本尚未适配')
+    const selections: Record<string, string> = {}
+    for (const [name, p] of Object.entries(proxy.proxies) as [
+      string,
+      { type: string; now: string },
+    ][])
+      if (p.type === 'Selector' && p.now) selections[name] = p.now
+    const scripts: Record<string, string> = {}
+    for (const name of [
+      'clash-start.nft',
+      'clash-stop.nft',
+      'setup.sh',
+      'down.sh',
+    ]) {
+      const file = join(this.dir, name)
+      if (
+        existsSync(file) &&
+        lstatSync(file).isFile() &&
+        lstatSync(file).size < 512000
+      )
+        scripts[name] = readFileSync(file, 'utf8')
+    }
+    return {
+      raw,
+      identity,
+      network: live.network,
+      version: version.version,
+      selections,
+      issues,
+      scriptNotes: compareScripts(scripts, live.network),
+      fingerprint: sha(live.signature + files),
+    }
+  }
+  async validate(s: Snapshot, raw: string) {
+    ensure(this.mode === 'policy', '只读模式禁止启动检查容器')
+    const { image, identity, bin } = await this.binding()
+    ensure(identity === s.identity, '容器已替换')
+    const { nft } = await this.network()
+    const dir = mkdtempSync(join(tmpdir(), 'gateway-check-'))
+    try {
+      const batch = join(dir, 'check.nft')
+      writeFileSync(batch, `delete table ip clash\n${nft}\n`)
+      await run('nft', '-c', '-f', batch)
+      const copy = join(dir, 'config')
+      cpSync(this.dir, copy, {
+        recursive: true,
+        filter: (p) => !p.endsWith('/cache.db'),
+      })
+      checkedTree(copy)
+      writeFileSync(join(copy, 'config.yaml'), raw)
+      await docker(
+        'run',
+        '--rm',
+        '--pull=never',
+        '--network=none',
+        '--cap-drop=ALL',
+        '--security-opt=no-new-privileges',
+        '--read-only',
+        '--memory=384m',
+        '--pids-limit=64',
+        '--cpus=1',
+        '--mount',
+        `type=bind,source=${copy},target=${inside},readonly`,
+        '--entrypoint',
+        bin,
+        image,
+        '-t',
+        '-d',
+        inside,
+        '-f',
+        path,
+      )
+      return ['相同镜像 mihomo -t', '现网 nft -c']
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+  async replace(identity: string, expected: string, raw: string) {
+    ensure(
+      this.mode === 'policy' &&
+        identity === (await this.binding()).identity &&
+        identity === env.MCXD_APPROVED,
+      '拒绝写入未登记容器',
+    )
+    atomic(this.file, expected, raw)
+  }
+  async reload(_raw: string, selections?: Record<string, string>) {
+    ensure(
+      this.mode === 'policy' &&
+        (await this.binding()).identity === env.MCXD_APPROVED,
+      '容器身份变化',
+    )
+    await this.api('/configs', { path })
+    if (selections) {
+      const proxy = await this.api('/proxies')
+      for (const [name, choice] of Object.entries(selections)) {
+        if (proxy.proxies[name]?.now !== choice) {
+          ensure(
+            name !== '.' &&
+              name !== '..' &&
+              proxy.proxies[name]?.all?.includes(choice),
+            '旧选项不可用',
+          )
+          await this.api(`/proxies/${encodeURIComponent(name)}`, {
+            name: choice,
+          })
+        }
+      }
+    }
+  }
+  async verify(raw: string) {
+    const data = openDocument(raw).data
+    const { rules } = await this.api('/rules')
+    const { proxies } = await this.api('/proxies')
+    const expected = data.rules as string[]
+    ensure(
+      rules.length === expected.length &&
+        expected.every((r, i) => {
+          const parts = splitRuleFields(r)
+          const target =
+            parts.at(-1) === 'no-resolve' ? parts.at(-2) : parts.at(-1)
+          return (
+            rules[i]?.proxy === target &&
+            (!['DOMAIN', 'DOMAIN-SUFFIX', 'DOMAIN-KEYWORD', 'IP-CIDR'].includes(
+              parts[0]!,
+            ) ||
+              rules[i]?.payload === parts[1])
+          )
+        }),
+      '活动规则不一致',
+    )
+    for (const g of data['proxy-groups'] as { name: string }[])
+      ensure(Object.hasOwn(proxies, g.name), '代理组未生效')
+    const sockets = await run(
+      'ss',
+      '-H',
+      '-l',
+      '-n',
+      '-t',
+      '-u',
+      'sport',
+      '=',
+      `:${String(data['tproxy-port'])}`,
+    )
+    ensure(/\btcp\b/.test(sockets) && /\budp\b/.test(sockets), '透明代理未监听')
+    const probe = env.MCXD_PROBE
+    ensure(probe, '缺少 DNS 复测域名')
+    await Promise.all(
+      [
+        53,
+        Number(
+          String((data.dns as Record<string, string>).listen)
+            .split(':')
+            .pop(),
+        ),
+      ].map(async (port) => {
+        const r = new Resolver({ timeout: 2000, tries: 1 })
+        r.setServers([`127.0.0.1:${port}`])
+        await r.resolve4(probe)
+      }),
+    )
+  }
+}

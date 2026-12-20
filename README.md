@@ -19,6 +19,12 @@ A modern, beautiful, and fully-featured web dashboard for [Mihomo](https://githu
 
 ---
 
+## Gateway mode
+
+[现有网关管理与本地测试指南](./docs/gateway.zh-CN.md) · [Isolated Linux rollback lab](./apps/gateway/lab/linux.ts)
+
+This branch can attach to an existing Mihomo instance. The gateway mode has its own authenticated console, preflight checks and independent recovery worker. Host network policy is read-only. The Linux fault lab runs in an isolated Docker network namespace.
+
 ## Policy editor fork
 
 This branch adds a shared visual and YAML workflow for routing rules, proxy groups and DNS policies. Build the UI and Control Agent together from this branch. The upstream demo and prebuilt images below do not include these changes.

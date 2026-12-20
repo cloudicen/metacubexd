@@ -1,0 +1,19 @@
+[Unit]
+Description=MetaCubeXD gateway console
+After=mcxd-gateway@serve.service
+[Service]
+Type=simple
+User=mcxd
+Group=mcxd
+EnvironmentFile=/etc/mcxd/console.env
+Environment=MCXD_GATEWAY=1
+ExecStart=/usr/bin/node /opt/mcxd/.output/server/index.mjs
+Restart=on-failure
+UMask=0077
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

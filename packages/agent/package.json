@@ -26,6 +26,8 @@
     }
   },
   "scripts": {
+    "build:gateway-lab": "esbuild ../../apps/gateway/lab/linux.ts --bundle --platform=node --target=node24 --outfile=../../apps/gateway/lab/lab.cjs",
+    "build:gateway": "esbuild src/gateway/worker.ts --bundle --platform=node --target=node24 --outfile=dist/executor.cjs",
     "test": "vitest run --passWithNoTests",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit"
@@ -38,6 +40,7 @@
   },
   "devDependencies": {
     "@types/node": "catalog:",
+    "esbuild": "0.28.1",
     "typescript": "catalog:",
     "vitest": "catalog:"
   }

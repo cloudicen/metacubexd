@@ -45,6 +45,7 @@ export interface MetacubexdBridge {
 }
 
 export interface MetacubexdRuntimeConfig {
+  gateway?: boolean
   defaultBackendURL?: string
   controlToken?: string
   githubToken?: string

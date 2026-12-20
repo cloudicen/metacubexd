@@ -1,0 +1,21 @@
+[Unit]
+Description=MetaCubeXD host worker (%i)
+After=docker.service network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=mcxd
+EnvironmentFile=/etc/mcxd/host.env
+ExecStart=/usr/bin/node /opt/mcxd/executor.cjs %i
+Restart=on-failure
+RestartSec=2
+UMask=0077
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=full
+# Docker must be able to see the private validation directory under /tmp.
+PrivateTmp=no
+
+[Install]
+WantedBy=multi-user.target

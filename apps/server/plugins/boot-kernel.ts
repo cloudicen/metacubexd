@@ -1,4 +1,5 @@
 import { defineNitroPlugin } from 'nitropack/runtime'
+import { gatewayMode } from '../lib/gateway'
 import { getAgent } from '../lib/supervisor'
 
 // All-in-One Server: Nitro is otherwise lazy — the agent only acts on
@@ -9,6 +10,7 @@ import { getAgent } from '../lib/supervisor'
 // server startup; the supervisor's crash watchdog and the dashboard's Start
 // action cover recovery.
 export default defineNitroPlugin((nitroApp) => {
+  if (gatewayMode()) return
   const { supervisor, scheduler, backupScheduler } = getAgent()
   console.log('[kernel] starting bundled mihomo on boot…')
   supervisor

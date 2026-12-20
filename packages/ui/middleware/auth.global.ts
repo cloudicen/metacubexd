@@ -2,6 +2,11 @@ export default defineNuxtRouteMiddleware((to) => {
   // Skip middleware on server
   if (import.meta.server) return
 
+  if (window.__METACUBEXD_CONFIG__?.gateway) {
+    if (to.path !== '/gateway') return navigateTo('/gateway', { replace: true })
+    return
+  }
+
   // Skip endpoint check in mock mode
   const config = useRuntimeConfig()
   if (config.public.mockMode) {

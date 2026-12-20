@@ -273,3 +273,19 @@ it('blocks selector cycles and resolver loops and validates plain DoH', () => {
     ).errors,
   ).toEqual([])
 })
+
+it('collects transient samples only for state, independently of the approved revision', async () => {
+  const inspect = lab.inspect.bind(lab)
+  let serial = 0
+  lab.inspect = async (details = false) => {
+    const snap = await inspect(details)
+    if (snap.telemetry) snap.telemetry.sampledAt = ++serial
+    return snap
+  }
+  const a = await state()
+  const b = await state()
+  expect(a.telemetry?.sampledAt).toBe(1)
+  expect(b.telemetry?.sampledAt).toBe(2)
+  expect(a.revision).toBe(b.revision)
+  expect((await lab.inspect()).telemetry).toBeUndefined()
+})

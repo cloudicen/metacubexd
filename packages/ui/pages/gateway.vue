@@ -4,6 +4,7 @@ import type {
   GatewayOperation,
   GatewayPlan,
   GatewayState,
+  GatewayTelemetry,
 } from '@metacubexd/config-editor'
 import {
   openDocument,
@@ -14,6 +15,7 @@ import {
   IconActivity,
   IconAdjustments,
   IconArrowRight,
+  IconChartBar,
   IconCheck,
   IconCircleFilled,
   IconClock,
@@ -39,6 +41,8 @@ const nav = [
   ['策略编辑', IconAdjustments],
   ['选路检查', IconRoute],
   ['变更中心', IconHistory],
+  ['站点状态', IconNetwork],
+  ['nft 命中', IconChartBar],
 ] as const
 const sections = ['分流规则', '代理分组', 'DNS 策略', 'YAML']
 const stageLabel = {
@@ -50,6 +54,7 @@ const stageLabel = {
   blocked: '恢复受阻',
 }
 const state = shallowRef<GatewayState>()
+const previous = shallowRef<GatewayTelemetry>()
 const tab = ref(0)
 const section = ref(0)
 const busy = ref(false)
@@ -194,6 +199,8 @@ async function load(restore = true) {
   const s = await api<GatewayState>('state')
   offset = s.now - Date.now()
   now.value = s.now
+  previous.value =
+    state.value?.identity === s.identity ? state.value.telemetry : undefined
   state.value = s
   history.value = s.history
   yaml.value = restore && s.draft ? s.draft.yaml : s.yaml
@@ -202,6 +209,7 @@ async function load(restore = true) {
 }
 function logout() {
   token.value = ''
+  previous.value = undefined
   state.value = undefined
   yaml.value = ''
   history.value = []
@@ -399,6 +407,12 @@ onUnmounted(() => clearInterval(timer))
         <span class="font-mono text-xs opacity-60"
           >#{{ state.revision.slice(0, 10) }}</span
         >
+        <span
+          v-if="[0, 2, 4, 5].includes(tab) && state.telemetry"
+          class="text-xs opacity-70"
+          >采样于 {{ at(state.telemetry.sampledAt)
+          }}{{ dirty ? ' · 请先保存草稿再刷新' : '' }}</span
+        >
         <template v-if="state.canEdit && !locked">
           <button v-if="tab === 0" class="primary btn ml-auto" @click="tab = 1">
             编辑策略 <IconArrowRight :size="16" />
@@ -436,7 +450,7 @@ onUnmounted(() => clearInterval(timer))
         </section>
         <section class="box">
           <h2><IconNetwork />站点互联</h2>
-          <strong>{{ n.neighbors ?? '—' }} / 2 邻居</strong>
+          <strong>{{ n.neighbors ?? '—' }} / 2 家庭链路</strong>
           <p>
             管理回程 {{ n.management || '未知' }} · 家庭表 {{ n.familyTable }}
           </p>
@@ -720,7 +734,24 @@ onUnmounted(() => clearInterval(timer))
           </fieldset>
         </template>
       </section>
+      <GatewayLinks
+        v-if="tab === 4 && state.telemetry"
+        :data="state.telemetry"
+      />
+      <GatewayCounters
+        v-if="tab === 5 && state.telemetry"
+        :data="state.telemetry"
+        :previous="previous"
+      />
+      <section v-if="[2, 4, 5].includes(tab) && !state.telemetry" class="box">
+        未获取到详细采样，请确认执行器版本后刷新。
+      </section>
       <div v-if="tab === 2" class="grid gap-4">
+        <GatewayRoutes
+          v-if="state.telemetry"
+          :paths="state.telemetry.paths"
+          :lab="state.mode === 'lab'"
+        />
         <section class="box overflow-x-auto">
           <h2>策略路由 · IPv4</h2>
           <table class="table">
@@ -865,6 +896,8 @@ onUnmounted(() => clearInterval(timer))
 </template>
 <style scoped>
 .gw {
+  height: 100dvh;
+  overflow-y: auto;
   font-size: 14px;
   color: #162b36;
   background: #f4f7f9;

@@ -2,6 +2,7 @@ import type {
   GatewayOperation,
   GatewayPlan,
   GatewayState,
+  GatewayTelemetry,
   Network,
 } from '@metacubexd/config-editor'
 import type { Journal } from './store'
@@ -10,6 +11,7 @@ import { networkIssues, openDocument } from '@metacubexd/config-editor'
 import { candidate, Denied, ensure, sha, visible } from './policy'
 
 export interface Snapshot {
+  telemetry?: GatewayTelemetry
   raw: string
   identity: string
   version: string
@@ -21,7 +23,7 @@ export interface Snapshot {
 }
 export interface Adapter {
   mode: GatewayState['mode']
-  inspect: () => Promise<Snapshot>
+  inspect: (includeTelemetry?: boolean) => Promise<Snapshot>
   validate: (snapshot: Snapshot, yaml: string) => Promise<string[]>
   replace: (identity: string, expected: string, yaml: string) => Promise<void>
   reload: (yaml: string, selections?: Record<string, string>) => Promise<void>
@@ -203,8 +205,9 @@ export class Engine {
     const planKey = `plan:${who}`
     if (action === 'status') return this.list().map((e) => e.op)
     if (action === 'state') {
-      const s = await this.adapter.inspect()
+      const s = await this.adapter.inspect(true)
       const state: GatewayState = {
+        telemetry: s.telemetry,
         mode: this.adapter.mode,
         identity: s.identity,
         version: s.version,

@@ -130,6 +130,34 @@ try {
         () => document.documentElement.scrollWidth <= window.innerWidth,
       ),
     )
+    for (const [tab, selector, total] of [
+      ['站点状态', '[data-wg]', 3],
+      ['选路检查', '[data-route]', 9],
+      ['nft 命中', '[data-hit]', 6],
+    ]) {
+      await button(tab)
+      assert.equal(await page.locator(selector).count(), total)
+      assert.ok(
+        await page.evaluate(
+          () => document.querySelector('.gw').scrollWidth <= window.innerWidth,
+        ),
+      )
+      if (tab === '站点状态') {
+        assert.equal(await page.locator('[data-neighbor]').count(), 2)
+        await page.locator('[data-ospf]').getByText('up Running').waitFor()
+        await page.locator('[data-table]').getByText('106').waitFor()
+        await page.locator('summary').first().click()
+        await page.getByText('从未握手').waitFor()
+      }
+    }
+    await page.getByTitle('刷新实况').click()
+    await page.getByText(/秒前比较/).waitFor()
+    await page.getByLabel('搜索规则或句柄').fill('透明代理投递')
+    assert.equal(await page.locator('[data-hit]').count(), 1)
+    await page.getByLabel('搜索规则或句柄').fill('')
+    await button('output')
+    assert.equal(await page.locator('[data-hit]').count(), 2)
+    await button('网络总览')
     await page.setViewportSize({ width: 1340, height: 900 })
     await button('编辑策略')
     await button('代理分组')

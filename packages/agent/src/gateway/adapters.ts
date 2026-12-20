@@ -1,4 +1,4 @@
-import type { Network } from '@metacubexd/config-editor'
+import type { GatewayTelemetry, Network } from '@metacubexd/config-editor'
 import type { Adapter, Snapshot } from './engine'
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -24,10 +24,28 @@ import {
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
-import { openDocument, splitRuleFields } from '@metacubexd/config-editor'
+import {
+  mihomoMode,
+  openDocument,
+  splitRuleFields,
+} from '@metacubexd/config-editor'
 import { parse } from 'yaml'
+import { labTelemetry } from './lab-telemetry'
 import { compareScripts, readNetwork } from './network'
 import { ensure, sha } from './policy'
+import {
+  fullStations,
+  links,
+  lookup,
+  nftCounters,
+  ospfNeighbors,
+  ospfProtocols,
+  otherQueries,
+  primaryQueries,
+  routeCounts,
+  tableText,
+  wireguard,
+} from './telemetry'
 
 const exec = promisify(execFile)
 export function atomic(path: string, expected: string, raw: string) {
@@ -126,8 +144,9 @@ export class Lab implements Adapter {
     if (!existsSync(this.path))
       writeFileSync(this.path, sample, { flag: 'wx', mode: 0o600 })
   }
-  async inspect(): Promise<Snapshot> {
+  async inspect(details = false): Promise<Snapshot> {
     return {
+      telemetry: details ? labTelemetry(this.network) : undefined,
       raw: readFileSync(this.path, 'utf8'),
       identity: this.identity,
       version: '模拟内核',
@@ -193,7 +212,32 @@ const docker = (...args: string[]) =>
   run('docker', '--host', 'unix:///var/run/docker.sock', ...args)
 const inside = '/root/.config/mihomo'
 const path = `${inside}/config.yaml`
-const dev = (s: string) => s.match(/\bdev (\S+)/)?.[1] ?? ''
+export function matchesController(
+  config: Record<string, unknown>,
+  data: Record<string, unknown>,
+) {
+  return (
+    mihomoMode(config.mode) === mihomoMode(data.mode) &&
+    ['routing-mark', 'tproxy-port', 'interface-name', 'mixed-port'].every(
+      (k) => config[k] === data[k],
+    )
+  )
+}
+
+export function supportedInvocation(bin: string, args: unknown) {
+  if (!['/mihomo', '/bin/mihomo', '/usr/local/bin/mihomo'].includes(bin))
+    return false
+  if (!Array.isArray(args) || args.length % 2 !== 0 || args.length > 4)
+    return false
+  const seen = new Set<string>()
+  for (let i = 0; i < args.length; i += 2) {
+    const flag = args[i]
+    if ((flag !== '-d' && flag !== '-f') || seen.has(flag)) return false
+    if (args[i + 1] !== (flag === '-d' ? inside : path)) return false
+    seen.add(flag)
+  }
+  return true
+}
 const digestNft = (s: string) =>
   s.replace(/counter packets \d+ bytes \d+/g, 'counter')
 const env = process.env
@@ -285,46 +329,33 @@ export class LinuxHost implements Adapter {
     return {
       identity,
       image: String(item.Image),
-      args: item.Args as string[],
+      args: item.Args === null ? [] : (item.Args as string[]),
       bin: String(item.Path),
     }
   }
-  private async network() {
+  private async network(details = false) {
+    const { MCXD_ADMIN_IP: admin, MCXD_HOME_A: a, MCXD_HOME_B: b } = env
     const query = (...args: string[]) =>
       run('ip', '-4', 'route', 'get', ...args)
-        .then(dev)
-        .catch(() => '')
-    const [nft, rules, local, management, a, b, neighbors, ports] =
-      await Promise.all([
-        run('nft', '-n', 'list', 'table', 'ip', 'clash'),
-        run('ip', '-4', 'rule', 'show'),
-        run('ip', '-4', 'route', 'show', 'table', '100'),
-        query(env.MCXD_ADMIN_IP ?? ''),
-        query(
-          env.MCXD_HOME_B ?? '',
-          'from',
-          env.MCXD_HOME_A ?? '',
-          'iif',
-          'wg1',
+    const [listing, rules, local, paths, bird, ports] = await Promise.all([
+      run('nft', '-n', '-a', 'list', 'table', 'ip', 'clash'),
+      run('ip', '-4', 'rule', 'show'),
+      run('ip', '-4', 'route', 'show', 'table', '100'),
+      Promise.all(primaryQueries(admin, a, b).map((t) => lookup(t, query))),
+      docker('exec', 'bird', 'birdc', 'show', 'ospf', 'neighbors').catch(
+        () => null,
+      ),
+      Promise.all(
+        links.map((i) =>
+          run('wg', 'show', i, 'listen-port')
+            .then(Number)
+            .catch(() => 0),
         ),
-        query(
-          env.MCXD_HOME_A ?? '',
-          'from',
-          env.MCXD_HOME_B ?? '',
-          'iif',
-          'wg2',
-        ),
-        docker('exec', 'bird', 'birdc', 'show', 'ospf', 'neighbors').catch(
-          () => '',
-        ),
-        Promise.all(
-          ['wg0', 'wg1', 'wg2'].map((i) =>
-            run('wg', 'show', i, 'listen-port')
-              .then(Number)
-              .catch(() => 0),
-          ),
-        ),
-      ])
+      ),
+    ])
+    const sampledAt = Date.now()
+    const nft = tableText(listing)
+    const neighbors = ospfNeighbors(bird)
     const agh = parse(readFileSync(this.aghFile, 'utf8'))
     const upstream = (agh?.dns?.upstream_dns ?? []).filter(
       (v: string) => !v.trim().startsWith('#') && v.trim(),
@@ -336,25 +367,63 @@ export class LinuxHost implements Adapter {
           ) || 0
         : 0
     const network = readNetwork(nft, rules, local, {
-      management,
-      familyPaths: [a, b],
-      neighbors: neighbors
-        ? (neighbors.match(/\bFull\/PtP\b/gi) ?? []).length
-        : null,
+      management: paths[0]?.route?.device ?? '',
+      familyPaths: paths.slice(1).map((p) => p.route?.device ?? ''),
+      neighbors: fullStations(neighbors),
       wgPorts: ports,
       dns,
     })
+    let telemetry: GatewayTelemetry | undefined
+    if (details) {
+      const [interfaces, protocols, table110] = await Promise.all([
+        Promise.all(
+          links.map(async (i, index) => {
+            const [link, stamps] = await Promise.all([
+              run('ip', '-j', 'link', 'show', 'dev', i).catch(() => null),
+              run('wg', 'show', i, 'latest-handshakes').catch(() => null),
+            ])
+            return wireguard(i, ports[index]!, link, stamps)
+          }),
+        ),
+        docker('exec', 'bird', 'birdc', 'show', 'protocols', 'all')
+          .then(ospfProtocols)
+          .catch(() => null),
+        run('ip', '-4', 'route', 'show', 'table', '110')
+          .then(routeCounts)
+          .catch(() => null),
+      ])
+      const additional = otherQueries(
+        admin,
+        a,
+        b,
+        network.redirect,
+        network.outbound,
+        env.MCXD_ROUTE_IP,
+        env.MCXD_EXTRA_ROUTES,
+      )
+      for (const task of additional) paths.push(await lookup(task, query))
+      telemetry = {
+        sampledAt,
+        links: interfaces,
+        neighbors,
+        protocols,
+        table110,
+        paths,
+        counters: nftCounters(listing),
+      }
+    }
     return {
+      telemetry,
       network,
       nft,
       signature: sha([digestNft(nft), rules, local].join('\n')),
     }
   }
-  async inspect(): Promise<Snapshot> {
+  async inspect(details = false): Promise<Snapshot> {
     const [{ identity, bin, args }, live, config, version, proxy] =
       await Promise.all([
         this.binding(),
-        this.network(),
+        this.network(details),
         this.api('/configs'),
         this.api('/version'),
         this.api('/proxies'),
@@ -375,33 +444,13 @@ export class LinuxHost implements Adapter {
       env.MCXD_APPROVED !== identity
     )
       issues.push('尚未核实控制密钥及固定容器身份')
-    if (
-      !/^\/(?:usr\/local\/)?bin\/mihomo$/.test(bin) ||
-      args.some(
-        (arg, i) =>
-          !(
-            (arg === '-d' && args[i + 1] === inside) ||
-            (arg === inside && args[i - 1] === '-d') ||
-            (arg === '-f' && args[i + 1] === path) ||
-            (arg === path && args[i - 1] === '-f')
-          ),
-      )
-    )
-      issues.push('内核启动参数尚未适配')
+    if (!supportedInvocation(bin, args)) issues.push('内核启动参数尚未适配')
     if (
       (data['external-controller'] as string)?.split(':').pop() !==
       String(this.apiPort)
     )
       issues.push('控制端口与已登记地址不一致')
-    if (
-      [
-        'mode',
-        'routing-mark',
-        'tproxy-port',
-        'interface-name',
-        'mixed-port',
-      ].some((k) => config[k] !== data[k])
-    )
+    if (!matchesController(config, data))
       issues.push('控制器与配置文件关键字段不一致')
     if (!/^v?1\.19\.32(?:\b|$)/.test(version.version))
       issues.push('内核版本尚未适配')
@@ -430,6 +479,7 @@ export class LinuxHost implements Adapter {
       raw,
       identity,
       network: live.network,
+      telemetry: live.telemetry,
       version: version.version,
       selections,
       issues,
@@ -439,8 +489,12 @@ export class LinuxHost implements Adapter {
   }
   async validate(s: Snapshot, raw: string) {
     ensure(this.mode === 'policy', '只读模式禁止启动检查容器')
-    const { image, identity, bin } = await this.binding()
-    ensure(identity === s.identity, '容器已替换')
+    const { image, identity, bin, args } = await this.binding()
+    ensure(
+      identity === s.identity && identity === env.MCXD_APPROVED,
+      '容器已替换或未登记',
+    )
+    ensure(supportedInvocation(bin, args), '内核启动参数尚未适配')
     const { nft } = await this.network()
     const dir = mkdtempSync(join(tmpdir(), 'gateway-check-'))
     try {

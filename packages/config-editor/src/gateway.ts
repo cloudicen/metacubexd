@@ -30,7 +30,91 @@ export interface GatewayOperation {
   actor: string
   changes: string[]
 }
+/** Transient observations have no place in a publication digest or rollback journal. */
+export interface WireGuardLink {
+  name: string
+  up: boolean | null
+  mtu: number | null
+  port: number
+  // Sorted epoch seconds, zero denotes a peer that has never handshaken.
+  handshakes: number[] | null
+}
+export interface OspfNeighbor {
+  instance: string
+  router: string
+  address: string
+  device: string
+  state: string
+  dead: string
+}
+export interface ForwardingLookup {
+  label: string
+  target: string
+  from?: string
+  input?: string
+  mark?: number
+  route: {
+    device: string
+    via?: string
+    source?: string
+    table: string
+    local: boolean
+  } | null
+}
+export interface NftHit {
+  chain: string
+  handle: string
+  expression: string
+  signature?: string
+  packets: string
+  bytes: string
+}
+export interface GatewayTelemetry {
+  sampledAt: number
+  links: WireGuardLink[]
+  neighbors: OspfNeighbor[] | null
+  protocols:
+    | {
+        name: string
+        state: string
+        info: string
+        imported: number | null
+        exported: number | null
+      }[]
+    | null
+  table110: {
+    total: number
+    bird: number
+    devices: Record<string, number>
+  } | null
+  paths: ForwardingLookup[]
+  counters: NftHit[]
+}
+
+// Both the runtime/disk comparison and the TUN compatibility test use this.
+// Other keys (including interface names) must keep exact comparisons.
+export function mihomoMode(value: unknown) {
+  return typeof value === 'string' ? value.toLowerCase() : undefined
+}
+
+export function hitDelta(now: NftHit, previous?: NftHit) {
+  if (
+    !previous ||
+    !now.handle ||
+    now.handle !== previous.handle ||
+    now.chain !== previous.chain ||
+    now.expression !== previous.expression ||
+    now.signature !== previous.signature
+  )
+    return null
+  const packets = BigInt(now.packets) - BigInt(previous.packets)
+  const bytes = BigInt(now.bytes) - BigInt(previous.bytes)
+  if (packets < 0 || bytes < 0) return null
+  return { packets: String(packets), bytes: String(bytes) }
+}
+
 export interface GatewayState {
+  telemetry?: GatewayTelemetry
   mode: 'lab' | 'read-only' | 'policy'
   identity: string
   revision: string
@@ -91,7 +175,7 @@ export function networkIssues(n: Network, data: ConfigObject) {
   if (dns?.['enhanced-mode'] !== 'redir-host')
     issues.push('DNS · 尚未验证家庭地址池选路，禁止切换 Fake-IP')
   if (
-    data.mode !== 'rule' ||
+    mihomoMode(data.mode) !== 'rule' ||
     (data.tun as ConfigObject)?.enable ||
     data['interface-name'] !== 'eth0'
   )
@@ -127,10 +211,18 @@ export function tracePath(
   const steps = source === 'host' ? ['OUTPUT'] : ['PREROUTING']
   if (port === 53 && (source === 'wg' || protocol === 'UDP'))
     return [...steps, 'dport 53 豁免']
+  if (source === 'wg')
+    return [
+      ...steps,
+      `TPROXY :${n.tproxy}`,
+      `mark ${n.redirect}`,
+      `表 ${n.lookup} 本地投递`,
+    ]
   return [
     ...steps,
     `mark ${n.redirect}`,
     `表 ${n.lookup}`,
+    'PREROUTING',
     `TPROXY :${n.tproxy}`,
   ]
 }

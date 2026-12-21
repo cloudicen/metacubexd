@@ -137,8 +137,39 @@ export interface TopologyNftTable {
   }[]
 }
 
+export type TopologyFlowCategory =
+  'input' | 'output' | 'forward' | 'tproxy' | 'redirected_output'
+
+export type TopologyFlowFamily = 'ipv4' | 'ipv6' | 'l2'
+
+export interface TopologyFlowCounter {
+  category: TopologyFlowCategory
+  family: TopologyFlowFamily
+  iif: string | null
+  oif: string | null
+  packets: string
+  bytes: string
+}
+
+/** Aggregate rule totals include packets even when a dynamic set is full. */
+export interface TopologyFlowTotal {
+  category: TopologyFlowCategory
+  family: TopologyFlowFamily
+  packets: string
+  bytes: string
+  accountedPackets: string
+  accountedBytes: string
+}
+
+export interface TopologyFlowMatrix {
+  epoch: string
+  rows: TopologyFlowCounter[]
+  totals: TopologyFlowTotal[]
+}
+
 export interface GatewayTopologySample {
   sampledAt: number
+  matrix?: TopologyFlowMatrix | null
   interfaces: TopologyInterface[] | null
   docker: TopologyDockerNetwork[] | null
   peers: TopologyPeer[] | null

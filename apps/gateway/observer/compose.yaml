@@ -1,0 +1,23 @@
+name: metacubexd-observer
+services:
+  observer:
+    # Set MCXD_OBSERVER_IMAGE to a locally pinned Node+nftables runtime at deployment.
+    image: ${MCXD_OBSERVER_IMAGE:?Specify a locally pinned observer runtime image}
+    network_mode: host
+    user: "0"
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    restart: unless-stopped
+    entrypoint: ["node", "/observer/observer.cjs"]
+    command: ["install", "--hold"]
+    volumes:
+      - ./observer.cjs:/observer/observer.cjs:ro
+      - ./inet.nft:/observer/inet.nft:ro
+      - ./bridge.nft:/observer/bridge.nft:ro
+    healthcheck:
+      test: ["CMD", "node", "/observer/observer.cjs", "check"]
+      interval: 30s
+      timeout: 15s
+      retries: 3

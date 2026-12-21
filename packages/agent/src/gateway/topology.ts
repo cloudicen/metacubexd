@@ -1,6 +1,9 @@
 import type {
   GatewayTopologySample,
   TopologyDockerNetwork,
+  TopologyFlowCategory,
+  TopologyFlowCounter,
+  TopologyFlowMatrix,
   TopologyInterface,
   TopologyMihomo,
   TopologyNftTable,
@@ -228,6 +231,129 @@ export function nftTopology(text: string): TopologyNftTable[] {
   return [...tables.values()]
 }
 
+const observerSets = {
+  input4: ['inet', 'input', 'ipv4'],
+  input6: ['inet', 'input', 'ipv6'],
+  output4: ['inet', 'output', 'ipv4'],
+  output6: ['inet', 'output', 'ipv6'],
+  forward4: ['inet', 'forward', 'ipv4'],
+  forward6: ['inet', 'forward', 'ipv6'],
+  tproxy4: ['inet', 'tproxy', 'ipv4'],
+  redirected_output4: ['inet', 'redirected_output', 'ipv4'],
+  forward_l2: ['bridge', 'forward', 'l2'],
+} as const
+
+function flowKey(category: TopologyFlowCategory, value: unknown) {
+  if (category === 'forward') {
+    const pair = (value as Raw | null)?.concat ?? value
+    if (
+      !Array.isArray(pair) ||
+      pair.length !== 2 ||
+      pair.some((x) => typeof x !== 'string' || !x)
+    )
+      throw new Error('invalid observer pair')
+    return { iif: pair[0] as string, oif: pair[1] as string }
+  }
+  if (typeof value !== 'string' || !value)
+    throw new Error('invalid observer interface')
+  return category === 'output' || category === 'redirected_output'
+    ? { iif: null, oif: value }
+    : { iif: value, oif: null }
+}
+
+/** Only consume known, versioned sets and matching aggregate rules. */
+export function flowMatrix(text: string): TopologyFlowMatrix | null {
+  const { nftables } = parseCounterJson(text) as { nftables: Raw[] }
+  const tableEntries = nftables.filter(
+    ({ table }) =>
+      table?.name === 'mcxd_observer' &&
+      (table.family === 'inet' || table.family === 'bridge'),
+  )
+  if (!tableEntries.length) return null
+  const tableFamilies = new Set(tableEntries.map(({ table }) => table.family))
+  const generation = tableEntries
+    .sort((a, b) => a.table.family.localeCompare(b.table.family))
+    .map(({ table }) => [table.family, table.handle, table.comment])
+  const rows: TopologyFlowCounter[] = []
+  const totals: TopologyFlowMatrix['totals'] = []
+  for (const [name, [tableFamily, category, family]] of Object.entries(
+    observerSets,
+  )) {
+    if (!tableFamilies.has(tableFamily)) continue
+    const matches = (x: Raw | undefined) =>
+      x?.family === tableFamily && x.table === 'mcxd_observer'
+    const matchingSets = nftables
+      .map((entry) => entry.set)
+      .filter((x) => matches(x) && x.name === name)
+    const rulePrefix = `mcxd-observer-v1:${name}`
+    const ruleComment = (rule: Raw) =>
+      rule.comment ??
+      rule.expr?.find((entry: Raw) => typeof entry.comment === 'string')
+        ?.comment
+    const matchingRules = nftables
+      .map((entry) => entry.rule)
+      .filter((x) => {
+        if (!matches(x)) return false
+        const comment = ruleComment(x)
+        return (
+          comment === rulePrefix ||
+          (typeof comment === 'string' &&
+            comment.startsWith(`${rulePrefix}:`) &&
+            /^[a-f0-9]{16}$/.test(comment.slice(rulePrefix.length + 1)))
+        )
+      })
+    if (matchingSets.length !== 1 || matchingRules.length !== 1)
+      throw new Error('observer schema mismatch')
+    const set = matchingSets[0]!
+    const rule = matchingRules[0]!
+    const aggregate = rule.expr.find(
+      (x: Raw) => x.counter && 'packets' in x.counter,
+    )?.counter
+    if (!aggregate) throw new Error('observer aggregate counter missing')
+    generation.push([tableFamily, set.handle, rule.handle, ruleComment(rule)])
+    const elements = [
+      ...(set.elem ?? []),
+      ...nftables
+        .map((entry) => entry.element)
+        .filter((x) => matches(x) && x.name === name)
+        .flatMap((x) => x.elem ?? []),
+    ]
+    let accountedPackets = 0n
+    let accountedBytes = 0n
+    const seen = new Set<string>()
+    for (const item of elements) {
+      const entry = item.elem ?? item
+      const key = flowKey(category, entry.val)
+      const identity = JSON.stringify(key)
+      if (seen.has(identity)) throw new Error('duplicate observer key')
+      seen.add(identity)
+      const measurement =
+        entry.counter ??
+        entry.expr?.find((statement: Raw) => statement.counter)?.counter
+      const packets = counter(measurement?.packets)
+      const bytes = counter(measurement?.bytes)
+      accountedPackets += BigInt(packets)
+      accountedBytes += BigInt(bytes)
+      rows.push({ category, family, ...key, packets, bytes })
+    }
+    totals.push({
+      category,
+      family,
+      packets: counter(aggregate.packets),
+      bytes: counter(aggregate.bytes),
+      accountedPackets: String(accountedPackets),
+      accountedBytes: String(accountedBytes),
+    })
+  }
+  return {
+    epoch: createHash('sha256')
+      .update(JSON.stringify(generation))
+      .digest('hex'),
+    rows,
+    totals,
+  }
+}
+
 type Command = (command: string, ...args: string[]) => Promise<string>
 type Docker = (...args: string[]) => Promise<string>
 
@@ -240,7 +366,8 @@ export async function collectTopology(
   const interfaceProbe = run('ip', '-j', '-d', '-s', 'link', 'show')
     .then(interfaceCounters)
     .catch(() => null)
-  const [interfaces, networks, peers, mihomo, nft] = await Promise.all([
+  const nftProbe = run('nft', '-j', 'list', 'ruleset').catch(() => null)
+  const [interfaces, networks, peers, mihomo, nft, matrix] = await Promise.all([
     interfaceProbe,
     (async () => {
       const ids = (await docker('network', 'ls', '-q', '--no-trunc'))
@@ -277,12 +404,16 @@ export async function collectTopology(
       .then(parseCounterJson)
       .then(mihomoCounters)
       .catch(() => null),
-    run('nft', '-j', 'list', 'ruleset')
-      .then(nftTopology)
+    nftProbe
+      .then((text) => (text === null ? null : nftTopology(text)))
+      .catch(() => null),
+    nftProbe
+      .then((text) => (text === null ? null : flowMatrix(text)))
       .catch(() => null),
   ])
   return {
     sampledAt: Date.now(),
+    matrix,
     interfaces,
     docker: networks,
     peers,

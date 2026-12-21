@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   collectTopology,
   dockerTopology,
+  flowMatrix,
   interfaceCounters,
   mihomoCounters,
   nftTopology,
@@ -116,6 +117,126 @@ describe('live topology source parsing', () => {
     expect(sample.peers).toEqual([])
     expect(sample.docker).toBeNull()
     expect(sample.nft).toBeNull()
+    expect(sample.matrix).toBeNull()
     expect(sample.mihomo?.connections).toBe(0)
+  })
+})
+
+describe('interface forwarding observer', () => {
+  const setNames = [
+    'input4',
+    'input6',
+    'output4',
+    'output6',
+    'forward4',
+    'forward6',
+    'tproxy4',
+    'redirected_output4',
+    'forward_l2',
+  ]
+  const entries = setNames.flatMap((name, index) => {
+    const family = name === 'forward_l2' ? 'bridge' : 'inet'
+    const element = {
+      elem: {
+        val: name.startsWith('forward') ? { concat: ['wg1', 'wg2'] } : 'wg1',
+        counter: { packets: '18446744073709551615', bytes: '1234' },
+      },
+    }
+    return [
+      {
+        set: {
+          family,
+          table: 'mcxd_observer',
+          name,
+          handle: index + 2,
+          elem: [element],
+        },
+      },
+      {
+        rule: {
+          family,
+          table: 'mcxd_observer',
+          chain: 'forward',
+          handle: index + 11,
+          comment: `mcxd-observer-v1:${name}:0123456789abcdef`,
+          expr: [
+            { counter: { packets: '18446744073709551615', bytes: '5678' } },
+          ],
+        },
+      },
+    ]
+  })
+  const json = () =>
+    JSON.stringify({
+      nftables: [
+        { table: { family: 'inet', name: 'mcxd_observer', handle: 1 } },
+        { table: { family: 'bridge', name: 'mcxd_observer', handle: 2 } },
+        ...entries,
+      ],
+    })
+
+  it('attributes IPv4/IPv6 and independent bridge counters to ordered interface pairs', () => {
+    const matrix = flowMatrix(json())!
+    expect(matrix.rows).toHaveLength(9)
+    expect(
+      matrix.rows.find((r) => r.category === 'forward' && r.family === 'ipv4'),
+    ).toEqual({
+      category: 'forward',
+      family: 'ipv4',
+      iif: 'wg1',
+      oif: 'wg2',
+      packets: '18446744073709551615',
+      bytes: '1234',
+    })
+    expect(matrix.rows.find((r) => r.category === 'tproxy')).toMatchObject({
+      iif: 'wg1',
+      oif: null,
+    })
+    expect(
+      matrix.rows.find((r) => r.category === 'redirected_output'),
+    ).toMatchObject({ iif: null, oif: 'wg1' })
+    expect(
+      matrix.totals.find((r) => r.category === 'forward' && r.family === 'l2'),
+    ).toMatchObject({
+      packets: '18446744073709551615',
+      bytes: '5678',
+      accountedPackets: '18446744073709551615',
+      accountedBytes: '1234',
+    })
+    expect(
+      flowMatrix(json().replaceAll('"bytes":"1234"', '"bytes":"4321"'))?.epoch,
+    ).toBe(matrix.epoch)
+    expect(
+      flowMatrix(json().replaceAll('0123456789abcdef', 'fedcba9876543210'))
+        ?.epoch,
+    ).not.toBe(matrix.epoch)
+  })
+
+  it('retains nft ruleset if the observer schema is invalid', async () => {
+    const sample = await collectTopology(
+      async (command) => {
+        if (command === 'nft')
+          return '{"nftables":[{"table":{"family":"inet","name":"mcxd_observer"}}]}'
+        throw new Error('source unavailable')
+      },
+      async () => {
+        throw new Error('Docker unavailable')
+      },
+      async () => '{"uploadTotal":0,"downloadTotal":0,"connections":[]}',
+    )
+    expect(sample.nft).toEqual([
+      { family: 'inet', name: 'mcxd_observer', chains: [] },
+    ])
+    expect(sample.matrix).toBeNull()
+  })
+
+  it('distinguishes observer absence from malformed or incomplete observer', () => {
+    expect(flowMatrix('{"nftables":[]}')).toBeNull()
+    const incomplete = {
+      nftables: [{ table: { family: 'inet', name: 'mcxd_observer' } }],
+    }
+    expect(() => flowMatrix(JSON.stringify(incomplete))).toThrow(
+      'observer schema mismatch',
+    )
   })
 })

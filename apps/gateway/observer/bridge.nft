@@ -1,0 +1,5 @@
+# L2 bridge forwarding is an independent layer, potentially overlapping L3.
+create table bridge mcxd_observer
+add set bridge mcxd_observer forward_l2 { type ifname . ifname; flags dynamic; size 16384; }
+add chain bridge mcxd_observer forward { type filter hook forward priority 100; policy accept; }
+add rule bridge mcxd_observer forward counter add @forward_l2 { iifname . oifname counter } comment "mcxd-observer-v1:forward_l2"

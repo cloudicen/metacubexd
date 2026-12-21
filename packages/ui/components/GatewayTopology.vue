@@ -44,6 +44,8 @@ interface Edge {
   rate?: number | null
   label?: string
   emphasis?: boolean
+  fromPort?: number
+  toPort?: number
 }
 const filter = ref<'all' | 'wireguard' | 'docker' | 'clash' | 'firewall'>('all')
 const filters = [
@@ -175,7 +177,7 @@ function edgePath(edge: Edge, index: Record<string, Node>) {
   const a = index[edge.from]!
   const b = index[edge.to]!
   const offset =
-    edge.direction === 'configured' ? 0 : edge.direction === 'rx' ? -11 : 11
+    edge.direction === 'configured' ? 0 : edge.direction === 'rx' ? -4 : 4
   if (a.x === b.x) {
     const forward = a.y < b.y
     const x1 = a.x + nodeWidth / 2 + offset
@@ -185,18 +187,18 @@ function edgePath(edge: Edge, index: Record<string, Node>) {
   }
   const forward = a.x < b.x
   const x1 = a.x + (forward ? nodeWidth : 0)
-  const y1 = a.y + nodeHeight / 2 + offset
+  const y1 = a.y + nodeHeight / 2 + (edge.fromPort ?? offset)
   const x2 = b.x + (forward ? 0 : nodeWidth)
-  const y2 = b.y + nodeHeight / 2 + offset
+  const y2 = b.y + nodeHeight / 2 + (edge.toPort ?? offset)
   const middle = (x1 + x2) / 2
   return `M ${x1} ${y1} C ${middle} ${y1}, ${middle} ${y2}, ${x2} ${y2}`
 }
 function edgeWidth(edge: Edge) {
   return edge.direction === 'configured'
-    ? 1.5
-    : edge.rate == null
-      ? 1.8
-      : Math.min(6, 1.4 + Math.log10(1 + edge.rate) / 1.8)
+    ? 0.9
+    : edge.rate == null || edge.rate === 0
+      ? 0.8
+      : Math.min(2.0, 0.85 + Math.log10(1 + edge.rate) / 8)
 }
 function truncate(value: string, length = 23) {
   return value.length > length ? `${value.slice(0, length - 1)}…` : value
@@ -484,6 +486,25 @@ const graph = computed(() => {
     dockerY += height + 12
   }
   const index = Object.fromEntries(nodes.map((n) => [n.id, n]))
+  // Give each interface a separate pair of ports on the network stack, avoiding
+  // the visually merged bundle produced by letting all edges share one anchor.
+  const kernelEdges = edges.filter(
+    (e) =>
+      (e.from === 'kernel' || e.to === 'kernel') &&
+      e.direction !== 'configured',
+  )
+  const kernelPeers = [
+    ...new Set(kernelEdges.map((e) => (e.from === 'kernel' ? e.to : e.from))),
+  ].sort((a, b) => (index[a]?.y ?? 0) - (index[b]?.y ?? 0))
+  const spacing = Math.min(12, 48 / Math.max(1, kernelPeers.length - 1))
+  for (const edge of kernelEdges) {
+    const peer = edge.from === 'kernel' ? edge.to : edge.from
+    const port =
+      (kernelPeers.indexOf(peer) - (kernelPeers.length - 1) / 2) * spacing +
+      (edge.direction === 'rx' ? -1 : 1) * Math.min(2, spacing / 3)
+    if (edge.from === 'kernel') edge.fromPort = port
+    else edge.toPort = port
+  }
   return { nodes, edges, index, height: Math.max(600, y + 30, dockerY + 14) }
 })
 const visibleNodes = computed(() => {
@@ -761,8 +782,8 @@ watch(
                 viewBox="0 0 10 10"
                 refX="9"
                 refY="5"
-                markerWidth="6"
-                markerHeight="6"
+                markerWidth="5"
+                markerHeight="5"
                 orient="auto-start-reverse"
               >
                 <path d="M 1 1 L 9 5 L 1 9 z" :fill="color" />
@@ -786,8 +807,8 @@ watch(
               v-show="visibleNodes.has(edge.from) && visibleNodes.has(edge.to)"
               :key="edge.id"
               :data-graph-edge="edge.id"
+              class="edge"
               :class="{
-                edge: true,
                 highlighted: edge.from === selected || edge.to === selected,
               }"
               @mouseenter="hoveredEdge = edge.id"
@@ -814,20 +835,24 @@ watch(
                 v-if="
                   edge.direction !== 'configured' &&
                   edge.rate != null &&
-                  edge.rate > 0
+                  edge.rate > 0 &&
+                  !paused &&
+                  (hoveredEdge === edge.id ||
+                    edge.from === selected ||
+                    edge.to === selected)
                 "
                 :d="edgePath(edge, graph.index)"
                 fill="none"
                 :stroke="edgeColor(edge)"
-                stroke-width="3"
-                stroke-dasharray="3 18"
+                stroke-width="0.9"
+                stroke-dasharray="2 22"
                 class="flow-pulse"
               />
               <path
                 :d="edgePath(edge, graph.index)"
                 fill="none"
                 stroke="transparent"
-                stroke-width="16"
+                stroke-width="10"
               />
               <title>
                 {{ graph.index[edge.from]?.label }} →
@@ -909,6 +934,7 @@ watch(
           ><span>内层及外层 WireGuard 流量、nft 多条规则可能重复计数。</span>
         </div>
       </section>
+      <GatewayTrafficMatrix :data="data" :previous="previous" />
       <section class="topology-box detail-panel" data-topology-details>
         <header class="panel-title">
           <div>
@@ -951,8 +977,7 @@ watch(
             ]"
             :key="label"
           >
-            <span>{{ label }}</span
-            ><b>{{ value }}</b>
+            <span>{{ label }}</span><b>{{ value }}</b>
           </div>
         </div>
         <p v-if="selectedInterface?.kind === 'veth'" class="detail-note">
@@ -1221,12 +1246,12 @@ watch(
                 :data-topology-rule="`${r.table}/${r.chain}/${r.handle}`"
               >
                 <td>
-                  <b>{{ r.table }}</b
-                  ><br />{{ r.chain }} #{{ r.handle }}
+                  <b>{{ r.table }}</b><br />{{ r.chain }} #{{ r.handle }}
                 </td>
                 <td>
-                  <code>{{ r.expression }}</code
-                  ><small v-if="r.packets == null">无独立计数器</small>
+                  <code>{{ r.expression }}</code><small v-if="r.packets == null"
+                    >无独立计数器</small
+                  >
                 </td>
                 <td>{{ amount(r.packets) }}</td>
                 <td>{{ humanBytes(r.bytes) }}</td>
@@ -1434,16 +1459,15 @@ watch(
 }
 .edge.highlighted path:first-child {
   opacity: 1;
-  filter: drop-shadow(0 1px 2px #7499a480);
 }
 .flow-pulse {
-  animation: packet-flow 1.7s linear infinite;
+  animation: packet-flow 2.8s linear infinite;
   pointer-events: none;
-  opacity: 0.86;
+  opacity: 0.7;
 }
 @keyframes packet-flow {
   to {
-    stroke-dashoffset: -42;
+    stroke-dashoffset: -48;
   }
 }
 @media (prefers-reduced-motion: reduce) {

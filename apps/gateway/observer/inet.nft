@@ -1,0 +1,21 @@
+# Dedicated verdict-neutral flow accounting table. Existing tables are untouched.
+create table inet mcxd_observer
+add set inet mcxd_observer input4 { type ifname; flags dynamic; size 4096; }
+add set inet mcxd_observer input6 { type ifname; flags dynamic; size 4096; }
+add set inet mcxd_observer output4 { type ifname; flags dynamic; size 4096; }
+add set inet mcxd_observer output6 { type ifname; flags dynamic; size 4096; }
+add set inet mcxd_observer forward4 { type ifname . ifname; flags dynamic; size 16384; }
+add set inet mcxd_observer forward6 { type ifname . ifname; flags dynamic; size 16384; }
+add set inet mcxd_observer tproxy4 { type ifname; flags dynamic; size 4096; }
+add set inet mcxd_observer redirected_output4 { type ifname; flags dynamic; size 4096; }
+add chain inet mcxd_observer input { type filter hook input priority 100; policy accept; }
+add chain inet mcxd_observer output { type filter hook output priority 100; policy accept; }
+add chain inet mcxd_observer forward { type filter hook forward priority 100; policy accept; }
+add rule inet mcxd_observer input meta nfproto ipv4 meta mark != 233 counter add @input4 { iifname counter } comment "mcxd-observer-v1:input4"
+add rule inet mcxd_observer input meta nfproto ipv6 counter add @input6 { iifname counter } comment "mcxd-observer-v1:input6"
+add rule inet mcxd_observer input meta nfproto ipv4 meta mark 233 counter add @tproxy4 { iifname counter } comment "mcxd-observer-v1:tproxy4"
+add rule inet mcxd_observer output meta nfproto ipv4 meta mark != 233 counter add @output4 { oifname counter } comment "mcxd-observer-v1:output4"
+add rule inet mcxd_observer output meta nfproto ipv6 counter add @output6 { oifname counter } comment "mcxd-observer-v1:output6"
+add rule inet mcxd_observer output meta nfproto ipv4 meta mark 233 counter add @redirected_output4 { oifname counter } comment "mcxd-observer-v1:redirected_output4"
+add rule inet mcxd_observer forward meta nfproto ipv4 counter add @forward4 { iifname . oifname counter } comment "mcxd-observer-v1:forward4"
+add rule inet mcxd_observer forward meta nfproto ipv6 counter add @forward6 { iifname . oifname counter } comment "mcxd-observer-v1:forward6"

@@ -93,6 +93,45 @@ export function labTopology(n: Network): GatewayTopologySample {
     { name: 'docker0', kind: 'bridge', rx: 6, tx: 8 },
     { name: 'vethdemo', kind: 'veth', master: 'docker0', rx: 8, tx: 6 },
   ]
+  const flowPaths = [
+    ['input', 'ipv4', 'wg0', null, 6],
+    ['output', 'ipv4', null, 'eth0', 38],
+    ['forward', 'ipv4', 'wg1', 'wg2', 10],
+    ['forward', 'ipv4', 'wg2', 'wg1', 6],
+    ['forward', 'ipv6', 'docker0', 'eth0', 2],
+    ['forward', 'l2', 'vethdemo', 'docker0', 4],
+    ['tproxy', 'ipv4', 'wg1', null, 7],
+    ['redirected_output', 'ipv4', null, 'lo', 3],
+  ] as const
+  const rows = flowPaths.map(([category, family, iif, oif, rate]) => ({
+    category,
+    family,
+    iif,
+    oif,
+    packets: packets(rate),
+    bytes: bytes(rate),
+  }))
+  const totals = [
+    ...new Set(rows.map((row) => `${row.category}:${row.family}`)),
+  ].map((key) => {
+    const matches = rows.filter(
+      (row) => `${row.category}:${row.family}` === key,
+    )
+    const packets = String(
+      matches.reduce((total, row) => total + BigInt(row.packets), 0n),
+    )
+    const bytes = String(
+      matches.reduce((total, row) => total + BigInt(row.bytes), 0n),
+    )
+    return {
+      category: matches[0]!.category,
+      family: matches[0]!.family,
+      packets,
+      bytes,
+      accountedPackets: packets,
+      accountedBytes: bytes,
+    }
+  })
   const sample = labTelemetry(n)
   const nft = [
     {
@@ -116,6 +155,7 @@ export function labTopology(n: Network): GatewayTopologySample {
   ]
   return {
     sampledAt,
+    matrix: { epoch: 'simulated', rows, totals },
     interfaces: descriptors.map(({ name, kind, master, rx, tx }, index) => ({
       name,
       kind,

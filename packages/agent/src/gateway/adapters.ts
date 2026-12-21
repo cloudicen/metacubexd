@@ -1,4 +1,8 @@
-import type { GatewayTelemetry, Network } from '@metacubexd/config-editor'
+import type {
+  GatewayTelemetry,
+  GatewayTopologySample,
+  Network,
+} from '@metacubexd/config-editor'
 import type { Adapter, Snapshot } from './engine'
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -30,7 +34,7 @@ import {
   splitRuleFields,
 } from '@metacubexd/config-editor'
 import { parse } from 'yaml'
-import { labTelemetry } from './lab-telemetry'
+import { labTelemetry, labTopology } from './lab-telemetry'
 import { compareScripts, readNetwork } from './network'
 import { ensure, sha } from './policy'
 import {
@@ -46,6 +50,7 @@ import {
   tableText,
   wireguard,
 } from './telemetry'
+import { collectTopology } from './topology'
 
 const exec = promisify(execFile)
 export function atomic(path: string, expected: string, raw: string) {
@@ -143,6 +148,9 @@ export class Lab implements Adapter {
     this.path = join(realpathSync(dir), 'lab.yaml')
     if (!existsSync(this.path))
       writeFileSync(this.path, sample, { flag: 'wx', mode: 0o600 })
+  }
+  async topology(): Promise<GatewayTopologySample> {
+    return labTopology(this.network)
   }
   async inspect(details = false): Promise<Snapshot> {
     return {
@@ -298,6 +306,27 @@ export class LinuxHost implements Adapter {
         realpathSync(this.file) === this.file,
       '主机路径异常',
     )
+  }
+  private topologyPending: Promise<GatewayTopologySample> | undefined
+  async topology(): Promise<GatewayTopologySample> {
+    if (!this.topologyPending) {
+      this.topologyPending = collectTopology(run, docker, async () => {
+        const response = await fetch(
+          `http://127.0.0.1:${this.apiPort}/connections`,
+          {
+            method: 'GET',
+            redirect: 'error',
+            signal: AbortSignal.timeout(5000),
+            headers: { Authorization: `Bearer ${env.MCXD_SECRET ?? ''}` },
+          },
+        )
+        ensure(response.ok, 'Mihomo API 异常')
+        return response.text()
+      }).finally(() => {
+        this.topologyPending = undefined
+      })
+    }
+    return this.topologyPending
   }
   private async binding() {
     const item = JSON.parse(

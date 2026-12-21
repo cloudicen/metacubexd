@@ -84,6 +84,14 @@ try {
   )
   assert.equal((await api('kernel/start')).status, 404)
   assert.equal((await api('gateway/state')).status, 200)
+  assert.equal((await api('gateway/topology', 'invalid')).status, 401)
+  assert.equal(
+    (await api('gateway/topology', token, 'https://invalid.example')).status,
+    403,
+  )
+  const topology = await api('gateway/topology')
+  assert.equal(topology.status, 200)
+  assert.ok((await topology.json()).sampledAt > 0)
   console.log('PASS authentication, origin, legacy routes, config.js')
   if (demo) {
     console.log(
@@ -122,6 +130,15 @@ try {
     await page.getByLabel('操作员令牌').fill(token)
     await button('登录')
     await page.getByText('转发路径').waitFor()
+    await button('实时拓扑')
+    await page.getByRole('status').filter({ hasText: /每 2 秒采样/ }).waitFor()
+    await button('暂停实时采样')
+    await page.getByRole('status').filter({ hasText: /已暂停 ·/ }).waitFor()
+    await button('继续实时采样')
+    await page.getByRole('status').filter({ hasText: /每 2 秒采样/ }).waitFor()
+    if (process.env.MCXD_TOPOLOGY_SHOT)
+      await page.screenshot({ path: process.env.MCXD_TOPOLOGY_SHOT })
+    await button('网络总览')
     if (process.env.MCXD_SHOT)
       await page.screenshot({ path: process.env.MCXD_SHOT })
     await page.setViewportSize({ width: 390, height: 844 })

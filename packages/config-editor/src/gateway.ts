@@ -69,6 +69,83 @@ export interface NftHit {
   packets: string
   bytes: string
 }
+/** Cumulative measurements, sampled only by the read-only topology action. */
+export interface TopologyInterface {
+  name: string
+  index: number
+  kind: string
+  master?: string
+  peerIndex?: number
+  up: boolean
+  rxBytes: string
+  txBytes: string
+  rxPackets: string
+  txPackets: string
+}
+
+export interface TopologyDockerNetwork {
+  id: string
+  name: string
+  driver: string
+  bridge?: string
+  containers: {
+    id: string
+    name: string
+    interface?: string
+    interfaceSource?: 'fdb'
+  }[]
+}
+
+export interface TopologyPeer {
+  device: string
+  id: string
+  rxBytes: string
+  txBytes: string
+}
+
+export interface TopologyMihomo {
+  upload: string
+  download: string
+  connections: number
+  // Bytes belong to current connections only; this aggregate can decrease.
+  flows: {
+    inbound: string
+    chain: string[]
+    network: string
+    connections: number
+    upload: string
+    download: string
+  }[]
+}
+
+export interface TopologyNftTable {
+  family: string
+  name: string
+  chains: {
+    name: string
+    hook?: string
+    type?: string
+    priority?: number
+    policy?: string
+    rules: {
+      handle: string
+      signature: string
+      expression: string
+      packets: string | null
+      bytes: string | null
+    }[]
+  }[]
+}
+
+export interface GatewayTopologySample {
+  sampledAt: number
+  interfaces: TopologyInterface[] | null
+  docker: TopologyDockerNetwork[] | null
+  peers: TopologyPeer[] | null
+  mihomo: TopologyMihomo | null
+  nft: TopologyNftTable[] | null
+}
+
 export interface GatewayTelemetry {
   sampledAt: number
   links: WireGuardLink[]

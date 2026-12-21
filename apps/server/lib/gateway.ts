@@ -15,6 +15,7 @@ export function gatewayMode() {
 const connections = new WeakMap<object, string>()
 const actions = new Set([
   'state',
+  'topology',
   'status',
   'draft',
   'plan',

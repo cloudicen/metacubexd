@@ -3,6 +3,7 @@ import type {
   GatewayPlan,
   GatewayState,
   GatewayTelemetry,
+  GatewayTopologySample,
   Network,
 } from '@metacubexd/config-editor'
 import type { Journal } from './store'
@@ -24,6 +25,7 @@ export interface Snapshot {
 export interface Adapter {
   mode: GatewayState['mode']
   inspect: (includeTelemetry?: boolean) => Promise<Snapshot>
+  topology?: () => Promise<GatewayTopologySample>
   validate: (snapshot: Snapshot, yaml: string) => Promise<string[]>
   replace: (identity: string, expected: string, yaml: string) => Promise<void>
   reload: (yaml: string, selections?: Record<string, string>) => Promise<void>
@@ -73,6 +75,29 @@ function issues(s: Snapshot) {
 }
 
 export class Engine {
+  private topologySample?: GatewayTopologySample
+  private topologyPending?: Promise<GatewayTopologySample>
+  private async sampleTopology() {
+    ensure(this.adapter.topology, '当前执行器不支持实时拓扑')
+    if (
+      this.topologySample &&
+      Date.now() - this.topologySample.sampledAt < 1000
+    )
+      return this.topologySample
+    if (!this.topologyPending) {
+      this.topologyPending = this.adapter
+        .topology()
+        .then((sample) => {
+          this.topologySample = sample
+          return sample
+        })
+        .finally(() => {
+          this.topologyPending = undefined
+        })
+    }
+    return this.topologyPending
+  }
+
   constructor(
     private journal: Journal,
     private adapter: Adapter,
@@ -203,6 +228,7 @@ export class Engine {
         actor.peer.replace(/^::ffff:/, '') === process.env.MCXD_ADMIN_IP)
     const draftKey = `draft:${who}`
     const planKey = `plan:${who}`
+    if (action === 'topology') return this.sampleTopology()
     if (action === 'status') return this.list().map((e) => e.op)
     if (action === 'state') {
       const s = await this.adapter.inspect(true)

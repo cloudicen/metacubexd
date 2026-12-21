@@ -232,6 +232,12 @@ it('denies readers the private policy and draft', async () => {
     canEdit: false,
     yaml: '',
   })
+  const [topology, concurrent] = await Promise.all([
+    engine.request(reader, 'topology'),
+    engine.request(reader, 'topology'),
+  ])
+  expect(topology).toMatchObject({ sampledAt: expect.any(Number) })
+  expect(concurrent).toEqual(topology)
   await expect(engine.request(reader, 'draft')).rejects.toThrow()
 })
 it('keeps unrelated protected values intact during DNS and group edits', () => {

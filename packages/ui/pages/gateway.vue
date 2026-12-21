@@ -5,6 +5,7 @@ import type {
   GatewayPlan,
   GatewayState,
   GatewayTelemetry,
+  GatewayTopologySample,
 } from '@metacubexd/config-editor'
 import {
   openDocument,
@@ -43,6 +44,7 @@ const nav = [
   ['变更中心', IconHistory],
   ['站点状态', IconNetwork],
   ['nft 命中', IconChartBar],
+  ['实时拓扑', IconNetwork],
 ] as const
 const sections = ['分流规则', '代理分组', 'DNS 策略', 'YAML']
 const stageLabel = {
@@ -55,6 +57,13 @@ const stageLabel = {
 }
 const state = shallowRef<GatewayState>()
 const previous = shallowRef<GatewayTelemetry>()
+const topology = shallowRef<GatewayTopologySample>()
+const previousTopology = shallowRef<GatewayTopologySample>()
+const topologyError = ref('')
+const topologyPaused = ref(false)
+let topologyPending = false
+let topologySession = 0
+let topologyFinished = false
 const tab = ref(0)
 const section = ref(0)
 const busy = ref(false)
@@ -207,7 +216,42 @@ async function load(restore = true) {
   base.value = restore && s.draft ? s.draft.base : s.revision
   plan.value = undefined
 }
+async function refreshTopology() {
+  if (
+    topologyPending ||
+    topologyFinished ||
+    tab.value !== 6 ||
+    !state.value ||
+    topologyPaused.value ||
+    document.hidden
+  )
+    return
+  topologyPending = true
+  const session = topologySession
+  try {
+    const next = await api<GatewayTopologySample>('topology')
+    if (session !== topologySession || topologyFinished || !state.value) return
+    if (topology.value?.sampledAt !== next.sampledAt) {
+      previousTopology.value = topology.value
+      topology.value = next
+    }
+    topologyError.value = ''
+  } catch (e) {
+    if (session === topologySession && state.value)
+      topologyError.value = e instanceof Error ? e.message : '实时采样失败'
+  } finally {
+    topologyPending = false
+  }
+}
+watch([tab, topologyPaused], () => {
+  if (tab.value === 6 && !topologyPaused.value) void refreshTopology()
+})
 function logout() {
+  topologySession++
+  topology.value = undefined
+  previousTopology.value = undefined
+  topologyError.value = ''
+  topologyPaused.value = false
   token.value = ''
   previous.value = undefined
   state.value = undefined
@@ -278,7 +322,10 @@ watch(yaml, () => {
   message.value = ''
 })
 let timer: ReturnType<typeof setInterval>
+let topologyTimer: ReturnType<typeof setInterval>
 onMounted(() => {
+  topologyFinished = false
+  topologyTimer = setInterval(() => void refreshTopology(), 2000)
   timer = setInterval(() => {
     now.value = Date.now() + offset
     if (locked.value && !busy.value && current.value?.stage !== 'blocked') {
@@ -294,7 +341,11 @@ onMounted(() => {
     }
   }, 1000)
 })
-onUnmounted(() => clearInterval(timer))
+onUnmounted(() => {
+  topologyFinished = true
+  clearInterval(timer)
+  clearInterval(topologyTimer)
+})
 </script>
 
 <template>
@@ -733,6 +784,30 @@ onUnmounted(() => clearInterval(timer))
             </template>
           </fieldset>
         </template>
+      </section>
+      <section v-if="tab === 6" class="grid gap-4">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="text-sm opacity-70" role="status">
+            {{
+              topologyError
+                ? `采样异常 · ${ topologyError}`
+                : topology
+                  ? (topologyPaused ? '已暂停 · ' : '每 2 秒采样 · ') +
+                    at(topology.sampledAt)
+                  : '等待拓扑采样'
+            }}
+          </div>
+          <button class="btn btn-sm" @click="topologyPaused = !topologyPaused">
+            {{ topologyPaused ? '继续实时采样' : '暂停实时采样' }}
+          </button>
+        </div>
+        <GatewayTopology
+          :data="topology"
+          :previous="previousTopology"
+          :network="state.network"
+          :paused="topologyPaused"
+          :error="topologyError"
+        />
       </section>
       <GatewayLinks
         v-if="tab === 4 && state.telemetry"

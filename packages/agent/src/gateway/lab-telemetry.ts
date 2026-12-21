@@ -1,4 +1,8 @@
-import type { GatewayTelemetry, Network } from '@metacubexd/config-editor'
+import type {
+  GatewayTelemetry,
+  GatewayTopologySample,
+  Network,
+} from '@metacubexd/config-editor'
 import { links, otherQueries, primaryQueries, stations } from './telemetry'
 
 // Static documentation addresses. No network access in lab mode.
@@ -71,5 +75,104 @@ export function labTelemetry(n: Network): GatewayTelemetry {
         bytes: String(total * 870),
       }
     }),
+  }
+}
+
+// Synthetic counters increase with time and never reach the production host.
+export function labTopology(n: Network): GatewayTopologySample {
+  const sampledAt = Date.now()
+  const elapsed = Math.floor(sampledAt / 1000) - 1500000000
+  const packets = (rate: number) => String(elapsed * rate)
+  const bytes = (rate: number) => String(elapsed * rate * 700)
+  const descriptors = [
+    { name: 'eth0', kind: 'ether', rx: 45, tx: 38 },
+    { name: 'lo', kind: 'loopback', rx: 13, tx: 13 },
+    { name: 'wg0', kind: 'wireguard', rx: 10, tx: 9 },
+    { name: 'wg1', kind: 'wireguard', rx: 16, tx: 18 },
+    { name: 'wg2', kind: 'wireguard', rx: 12, tx: 15 },
+    { name: 'docker0', kind: 'bridge', rx: 6, tx: 8 },
+    { name: 'vethdemo', kind: 'veth', master: 'docker0', rx: 8, tx: 6 },
+  ]
+  const sample = labTelemetry(n)
+  const nft = [
+    {
+      family: 'ip',
+      name: 'clash',
+      chains: [...new Set(sample.counters.map((r) => r.chain))].map((name) => ({
+        name,
+        hook: name === 'clash_tproxy' ? undefined : name,
+        policy: name === 'clash_tproxy' ? undefined : 'accept',
+        rules: sample.counters
+          .filter((r) => r.chain === name)
+          .map((r) => ({
+            handle: r.handle,
+            signature: r.expression,
+            expression: r.expression,
+            packets: r.packets,
+            bytes: r.bytes,
+          })),
+      })),
+    },
+  ]
+  return {
+    sampledAt,
+    interfaces: descriptors.map(({ name, kind, master, rx, tx }, index) => ({
+      name,
+      kind,
+      master,
+      index: index + 1,
+      up: true,
+      rxBytes: bytes(rx),
+      rxPackets: packets(rx),
+      txBytes: bytes(tx),
+      txPackets: packets(tx),
+    })),
+    docker: [
+      {
+        id: 'bridge-lab',
+        name: 'bridge',
+        driver: 'bridge',
+        bridge: 'docker0',
+        containers: [{ id: 'demo', name: 'demo-service' }],
+      },
+      {
+        id: 'host-lab',
+        name: 'host',
+        driver: 'host',
+        containers: [{ id: 'clash', name: 'clash-meta' }],
+      },
+    ],
+    peers: links.flatMap((device, i) => [
+      {
+        device,
+        id: `sim-peer-${i + 1}`,
+        rxBytes: bytes(8 + i),
+        txBytes: bytes(9 + i),
+      },
+    ]),
+    mihomo: {
+      upload: bytes(15),
+      download: bytes(23),
+      connections: 24,
+      flows: [
+        {
+          inbound: 'DEFAULT-TPROXY',
+          chain: ['模拟出口', '代理'],
+          network: 'tcp',
+          connections: 12,
+          upload: bytes(8),
+          download: bytes(12),
+        },
+        {
+          inbound: 'DEFAULT-MIXED',
+          chain: ['DIRECT'],
+          network: 'tcp',
+          connections: 12,
+          upload: bytes(7),
+          download: bytes(11),
+        },
+      ],
+    },
+    nft,
   }
 }

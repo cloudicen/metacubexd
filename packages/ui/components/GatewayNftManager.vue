@@ -5,6 +5,7 @@ type Table = {
   text: string
   enabled: boolean
   managed: boolean
+  persistentEnabled?: boolean
   base: string
 }
 type Operation = {
@@ -19,6 +20,10 @@ type State = {
   now: number
   canManage: boolean
   transaction: Operation | null
+  startup?: {
+    stage: 'restoring' | 'ready' | 'failed'
+    failures: string[]
+  } | null
 }
 type Chain = {
   name: string
@@ -173,6 +178,18 @@ function addChain() {
   })
   renderVisual()
 }
+function removeChain(index: number) {
+  chains.value.splice(index, 1)
+  renderVisual()
+}
+function removeRule(chain: Chain, index: number) {
+  chain.rules.splice(index, 1)
+  renderVisual()
+}
+function addRule(chain: Chain) {
+  chain.rules.push('counter')
+  renderVisual()
+}
 function create() {
   selected.value = undefined
   family.value = 'inet'
@@ -272,7 +289,11 @@ onMounted(() => {
   })
   timer = setInterval(() => {
     now.value = Date.now() + offset
-    if (pending.value && !busy.value)
+    if (
+      (pending.value ||
+        (state.value?.startup && state.value.startup.stage !== 'ready')) &&
+      !busy.value
+    )
       void load().catch(() => {
         error.value = '管理连接暂时中断，独立恢复服务仍在执行。'
       })
@@ -295,6 +316,23 @@ onUnmounted(() => clearInterval(timer))
       </p>
       <div v-if="state && !state.canManage" class="my-3 alert alert-warning">
         当前未取得 NFT 写入授权或独立回滚服务未就绪。
+      </div>
+      <div v-if="state?.startup" class="my-2 text-sm">
+        <span v-if="state.startup.stage === 'ready'"
+          >启动恢复已就绪 · 已确认的启用表将在服务器重启后自动恢复。</span
+        >
+        <div v-else class="alert alert-warning">
+          <div>
+            {{
+              state.startup.stage === 'failed'
+                ? '启动恢复未完成，后台将自动重试。'
+                : '正在恢复已确认规则。'
+            }}
+            <div v-for="failure in state.startup.failures" :key="failure">
+              {{ failure }}
+            </div>
+          </div>
+        </div>
       </div>
       <div v-if="tx && pending" class="my-3 alert flex flex-wrap alert-warning">
         <span
@@ -532,10 +570,7 @@ onUnmounted(() => clearInterval(timer))
                 >
                 <button
                   class="btn btn-ghost btn-sm"
-                  @click="
-                    chains.splice(i, 1);
-                    renderVisual()
-                  "
+                  @click="removeChain(i)"
                 >
                   删除链
                 </button>
@@ -559,20 +594,14 @@ onUnmounted(() => clearInterval(timer))
                   @input="renderVisual"
                 /><button
                   class="btn btn-ghost btn-sm"
-                  @click="
-                    chain.rules.splice(r, 1);
-                    renderVisual()
-                  "
+                  @click="removeRule(chain, r)"
                 >
                   删除
                 </button>
               </div>
               <button
                 class="btn justify-self-start btn-outline btn-sm"
-                @click="
-                  chain.rules.push('counter');
-                  renderVisual()
-                "
+                @click="addRule(chain)"
               >
                 ＋ 添加规则
               </button>

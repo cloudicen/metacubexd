@@ -15,6 +15,7 @@ interface Table extends NftKey {
   text: string
   enabled: boolean
   managed: boolean
+  persistentEnabled?: boolean
   base: string
 }
 interface Plan {
@@ -25,6 +26,7 @@ interface Plan {
   after: string | null
   definition: string
   expires: number
+  bootId?: string
 }
 interface Transaction extends Plan {
   stage:
@@ -205,6 +207,17 @@ export class LabNft implements NftBackend {
   }
 }
 
+interface Definition {
+  text: string
+  base: string
+  enabled?: boolean
+}
+interface Startup {
+  bootId: string
+  stage: 'restoring' | 'ready' | 'failed'
+  failures: string[]
+}
+
 export class NftManager {
   constructor(
     private journal: Journal,
@@ -214,16 +227,24 @@ export class NftManager {
     private lab = false,
     private now = Date.now,
     private timeout = 120000,
+    private bootId = 'lab',
   ) {}
   private current() {
     return this.journal.read<Transaction>('nft-transaction')
   }
   private definitions() {
     return (
-      this.journal.read<Record<string, { text: string; base: string }>>(
-        'nft-definitions',
-      ) ?? {}
+      this.journal.read<Record<string, Definition>>('nft-definitions') ?? {}
     )
+  }
+  private startupStatus() {
+    const status = this.journal.read<Startup>('nft-startup')
+    return status?.bootId === this.bootId
+      ? status
+      : { bootId: this.bootId, stage: 'restoring' as const, failures: [] }
+  }
+  private startupReady() {
+    return this.startupStatus().stage === 'ready'
   }
   private busy(t?: Transaction) {
     return (
@@ -238,7 +259,8 @@ export class NftManager {
     return (
       this.enabled &&
       (this.lab ? actor.role === 'publisher' : actor.role === 'nft') &&
-      this.ready()
+      this.ready() &&
+      this.startupReady()
     )
   }
   private async restore(t: Transaction, reason: string) {
@@ -256,6 +278,63 @@ export class NftManager {
         reason: '回滚失败，请通过独立管理通道检查',
       })
     }
+  }
+  // Reconcile only once per kernel boot, using the confirmed definitions.
+  // A failed restore is retried by the watchdog, including if an interface
+  // needed by a rule is created later during boot.
+  async startup() {
+    if (!this.enabled || this.startupReady()) return
+    await this.journal.exclusive(async () => {
+      if (this.startupReady()) return
+      const status: Startup = {
+        bootId: this.bootId,
+        stage: 'restoring',
+        failures: [],
+      }
+      this.journal.write('nft-startup', status)
+      const t = this.current()
+      if (t && this.busy(t)) {
+        const restored = await this.restore(t, '宿主机重启，撤销未确认事务')
+        if (restored.stage === 'blocked') {
+          status.failures.push(tableKey(t.key) + ' 未确认事务回滚失败')
+        }
+      }
+      if (!status.failures.length) {
+        const definitions = this.definitions()
+        for (const [id, definition] of Object.entries(definitions)) {
+          const [family, name] = id.split(' ')
+          const key = { family: family!, name: name! }
+          try {
+            validateTable(key, definition.text)
+            // Legacy definitions encoded disabled state as the hash of an
+            // absent table. Migrate this to an explicit persisted flag.
+            const enabled = definition.enabled ?? definition.base !== sha('')
+            const current = await this.backend.read(key)
+            const desired = enabled ? definition.text : null
+            if (
+              enabled
+                ? sha(current ?? '') !== definition.base || current === null
+                : current !== null
+            ) {
+              await this.backend.check(key, current, desired)
+              await this.backend.apply(key, current, desired)
+            }
+            const actual = await this.backend.read(key)
+            ensure((actual !== null) === enabled, '启动恢复复核失败')
+            definitions[id] = {
+              text: definition.text,
+              enabled,
+              base: sha(actual ?? ''),
+            }
+            this.journal.write('nft-definitions', definitions)
+          } catch {
+            status.failures.push(id + ' 恢复失败，等待重试')
+          }
+        }
+      }
+      status.stage = status.failures.length ? 'failed' : 'ready'
+      this.journal.write('nft-startup', status)
+    })
   }
   async recover(force = false) {
     return this.journal.exclusive(async () => {
@@ -275,15 +354,16 @@ export class NftManager {
       const tables: Table[] = []
       for (const key of await this.backend.list()) {
         const text = await this.backend.read(key)
+        const definition = definitions[key.family + ' ' + key.name]
         if (text !== null)
           tables.push({
             ...key,
-            text:
-              definitions[key.family + ' ' + key.name]?.base === sha(text)
-                ? definitions[key.family + ' ' + key.name]!.text
-                : text,
+            text: definition?.base === sha(text) ? definition.text : text,
             enabled: true,
             managed: own(key),
+            persistentEnabled: definition
+              ? (definition.enabled ?? definition.base !== sha(''))
+              : undefined,
             base: sha(text),
           })
       }
@@ -296,6 +376,8 @@ export class NftManager {
             text: definition.text,
             enabled: false,
             managed: true,
+            persistentEnabled:
+              definition.enabled ?? definition.base !== sha(''),
             base: sha(''),
           })
         }
@@ -304,6 +386,7 @@ export class NftManager {
         emptyBase: sha(''),
         canManage: this.writable(actor),
         transaction: this.current() ?? null,
+        startup: this.enabled ? this.startupStatus() : null,
         now: this.now(),
       }
     }
@@ -329,9 +412,17 @@ export class NftManager {
         if (t.applied !== current) return this.restore(t, '规则表状态复测失败')
         if (this.now() >= t.deadline) return this.restore(t, '确认超时')
         const defs = this.definitions()
-        defs[tableKey(t.key)] = { text: t.definition, base: sha(current ?? '') }
-        this.journal.write('nft-definitions', defs)
-        return this.put({ ...t, stage: 'confirmed' })
+        defs[tableKey(t.key)] = {
+          text: t.definition,
+          enabled: t.after !== null,
+          base: sha(current ?? ''),
+        }
+        const confirmed: Transaction = { ...t, stage: 'confirmed' }
+        this.journal.writeMany({
+          'nft-definitions': defs,
+          'nft-transaction': confirmed,
+        })
+        return confirmed
       }
       ensure(!this.busy(t), '先处理待确认的 NFT 事务')
       const policy =
@@ -364,6 +455,7 @@ export class NftManager {
           after,
           definition,
           expires: this.now() + 120000,
+          bootId: this.bootId,
         }
         this.journal.write('nft-plan:' + actor.name, plan)
         return { id: plan.id, expires: plan.expires }
@@ -371,7 +463,10 @@ export class NftManager {
       ensure(action === 'nftapply', '未知 NFT 操作')
       const plan = this.journal.read<Plan>('nft-plan:' + actor.name)
       ensure(
-        plan && plan.id === input.id && plan.expires > this.now(),
+        plan &&
+          plan.id === input.id &&
+          plan.expires > this.now() &&
+          plan.bootId === this.bootId,
         '校验计划已过期',
       )
       ensure(

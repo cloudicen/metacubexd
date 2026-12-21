@@ -45,8 +45,9 @@ if (process.argv[2] === 'watch') {
     3000,
   )
   const tick = async () => {
-    journal.write('nft-lab-tick', Date.now())
     try {
+      await manager.startup()
+      journal.write('nft-lab-tick', Date.now())
       await manager.recover()
     } catch (error) {
       console.error('watch', error)
@@ -110,11 +111,17 @@ if (process.argv[2] === 'watch') {
       fetch('http://127.0.0.1:18080', { signal: AbortSignal.timeout(800) }),
     )
     console.log('PASS real nft rule blocks WebUI access')
-    for (let i=0;i<50;i++) {
-      if (journal.read<{stage:string}>('nft-transaction')?.stage==='restored') break
+    for (let i = 0; i < 50; i++) {
+      if (
+        journal.read<{ stage: string }>('nft-transaction')?.stage === 'restored'
+      )
+        break
       await sleep(200)
     }
-    assert.equal(journal.read<{stage:string}>('nft-transaction')?.stage,'restored')
+    assert.equal(
+      journal.read<{ stage: string }>('nft-transaction')?.stage,
+      'restored',
+    )
     assert.equal(await backend.read(table), baseline)
     assert.equal(
       await (
@@ -126,6 +133,68 @@ if (process.argv[2] === 'watch') {
     )
     console.log(
       'PASS independent watchdog restores WebUI and previous nft table',
+    )
+    watcher.kill('SIGTERM')
+    await new Promise<void>((resolve) => watcher.once('exit', () => resolve()))
+    const staging = new NftManager(
+      journal,
+      backend,
+      () => true,
+      true,
+      false,
+      Date.now,
+      3000,
+    )
+    const stagePlan = (input: Record<string, unknown>) =>
+      staging.request(actor, 'nftplan', input) as Promise<{ id: string }>
+    const disabled = { family: 'inet', name: 'mcxd_user_disabled' }
+    const disabledPlan = await stagePlan({
+      ...disabled,
+      text: good.replace(table.name, disabled.name),
+      enabled: false,
+      base: sha(''),
+    })
+    await staging.request(actor, 'nftapply', { id: disabledPlan.id })
+    await staging.request({ ...actor, connection: 'disabled' }, 'nftconfirm', {
+      id: disabledPlan.id,
+    })
+    plan = await stagePlan({
+      ...table,
+      text: bad,
+      enabled: true,
+      base: sha(baseline),
+    })
+    await staging.request(actor, 'nftapply', { id: plan.id })
+    // Emulate the kernel losing all managed tables across a reboot while
+    // retaining the durable journal. Start a replacement watchdog boot.
+    await backend.apply(table, await backend.read(table), null)
+    const restarted = new NftManager(
+      journal,
+      backend,
+      () => true,
+      true,
+      false,
+      Date.now,
+      3000,
+      'boot-two',
+    )
+    await restarted.startup()
+    assert.equal(await backend.read(table), baseline)
+    assert.equal(await backend.read(disabled), null)
+    assert.equal(
+      journal.read<{ stage: string }>('nft-transaction')?.stage,
+      'restored',
+    )
+    assert.equal(
+      await (
+        await fetch('http://127.0.0.1:18080', {
+          signal: AbortSignal.timeout(1500),
+        })
+      ).text(),
+      'reachable',
+    )
+    console.log(
+      'PASS new kernel restores confirmed table, leaves disabled table absent and cancels pending DROP',
     )
     await backend.apply(table, baseline, null)
     assert.deepEqual(await backend.list(), before)
@@ -139,7 +208,7 @@ if (process.argv[2] === 'watch') {
     .finally(async () => {
       watcher.kill('SIGTERM')
       await new Promise<void>((resolve) => {
-        if (watcher.exitCode !== null) resolve()
+        if (watcher.exitCode !== null || watcher.signalCode !== null) resolve()
         else watcher.once('exit', () => resolve())
       })
       const current = await backend.read(table)

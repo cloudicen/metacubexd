@@ -18,7 +18,7 @@ export class Journal {
     this.db = new DatabaseSync(join(dir, 'events.db'))
     this.lock = new DatabaseSync(join(dir, 'writer.db'))
     this.db.exec(
-      'PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS records (id TEXT PRIMARY KEY,data BLOB NOT NULL)',
+      'PRAGMA busy_timeout=3000; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS records (id TEXT PRIMARY KEY,data BLOB NOT NULL)',
     )
   }
   async exclusive<T>(action: () => Promise<T>): Promise<T> {
@@ -61,6 +61,16 @@ export class Journal {
     this.db
       .prepare('INSERT OR REPLACE INTO records (id,data) VALUES (?,?)')
       .run(id, Buffer.concat([iv, cipher.getAuthTag(), data]))
+  }
+  writeMany(records: Record<string, unknown>) {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      for (const [id, value] of Object.entries(records)) this.write(id, value)
+      this.db.exec('COMMIT')
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
   }
   close() {
     this.db.close()

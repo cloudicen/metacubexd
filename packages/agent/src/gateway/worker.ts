@@ -6,6 +6,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  readFileSync,
   unlinkSync,
 } from 'node:fs'
 import { createServer } from 'node:http'
@@ -57,6 +58,9 @@ async function main() {
     space === 'lab',
     Date.now,
     space === 'lab' ? Number(env.MCXD_LAB_MS) || 7000 : 120000,
+    space === 'lab'
+      ? (env.MCXD_LAB_BOOT_ID ?? 'lab')
+      : readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(),
   )
   const command = process.argv[2]
   if (command === 'inspect') {
@@ -86,6 +90,7 @@ async function main() {
     const tick = async () => {
       try {
         journal.write(tickId, Date.now())
+        await nft.startup()
         await nft.recover()
         const result = await engine.recover()
         if (result) console.error('Recovery:', result.id, result.stage)

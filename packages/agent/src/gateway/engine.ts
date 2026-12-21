@@ -37,7 +37,7 @@ export interface Adapter {
 }
 export interface Actor {
   name: string
-  role: 'reader' | 'editor' | 'publisher'
+  role: 'reader' | 'editor' | 'publisher' | 'nft'
   peer: string
   connection: string
 }
@@ -220,7 +220,7 @@ export class Engine {
     input: Record<string, unknown> = {},
   ): Promise<unknown> {
     const who = actor.name
-    const editor = actor.role !== 'reader'
+    const editor = actor.role === 'editor' || actor.role === 'publisher'
     const publisher =
       actor.role === 'publisher' &&
       this.adapter.mode !== 'read-only' &&
@@ -251,6 +251,12 @@ export class Engine {
       return state
     }
     ensure(editor, '没有编辑权限')
+    const nft = this.journal.read<{ stage: string }>('nft-transaction')
+    ensure(
+      !nft ||
+        !['applying', 'pending', 'restoring', 'blocked'].includes(nft.stage),
+      'NFT 事务待处理',
+    )
     return this.journal.exclusive(async () => {
       const list = this.list()
       const e = list[0]

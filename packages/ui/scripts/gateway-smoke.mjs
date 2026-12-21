@@ -231,7 +231,6 @@ try {
     for (const [tab, selector, total] of [
       ['站点状态', '[data-wg]', 3],
       ['选路检查', '[data-route]', 9],
-      ['nft 命中', '[data-hit]', 6],
     ]) {
       await button(tab)
       assert.equal(await page.locator(selector).count(), total)
@@ -248,15 +247,30 @@ try {
         await page.getByText('从未握手').waitFor()
       }
     }
-    await page.getByTitle('刷新实况').click()
-    await page.getByText(/秒前比较/).waitFor()
-    await page.getByLabel('搜索规则或句柄').fill('透明代理投递')
-    assert.equal(await page.locator('[data-hit]').count(), 1)
-    await page.getByLabel('搜索规则或句柄').fill('')
-    await button('output')
-    assert.equal(await page.locator('[data-hit]').count(), 2)
-    await button('网络总览')
+    assert.equal(
+      await page.getByRole('button', { name: 'nft 命中', exact: true }).count(),
+      0,
+    )
     await page.setViewportSize({ width: 1340, height: 900 })
+    await button('nft 规则管理')
+    await page.getByLabel('表名', { exact: true }).fill('mcxd_user_smoke')
+    await button('校验表规则')
+    await page.getByText('语法校验通过，等待应用。').waitFor()
+    await button('应用并等待确认')
+    await button('确认保留')
+    await page.getByText('最近事务 confirmed').waitFor()
+    await page.getByRole('button', { name: /inet mcxd_user_smoke/ }).click()
+    await button('文本编辑')
+    assert.match(
+      await page.getByLabel('NFT 表文本').inputValue(),
+      /mcxd_user_smoke/,
+    )
+    await page.getByLabel('启用', { exact: true }).uncheck()
+    await button('校验表规则')
+    await button('应用并等待确认')
+    await button('立即回滚')
+    await page.getByText(/最近事务 restored/).waitFor()
+    await button('网络总览')
     await button('编辑策略')
     await button('代理分组')
     await button('DNS 策略')

@@ -14,6 +14,7 @@ import { Lab, LinuxHost } from './adapters'
 import { Engine } from './engine'
 import { Denied, ensure, sha } from './policy'
 import { Journal } from './store'
+import { HostNft, LabNft, NftManager } from './nft-manager'
 
 async function main() {
   process.umask(0o077)
@@ -48,6 +49,15 @@ async function main() {
       ? Math.max(3000, Number(env.MCXD_LAB_MS) || 120000)
       : 120000,
   )
+  const nft = new NftManager(
+    journal,
+    space === 'lab' ? new LabNft(journal) : new HostNft(),
+    ready,
+    space === 'lab' || env.MCXD_NFT_MANAGEMENT === '1',
+    space === 'lab',
+    Date.now,
+    space === 'lab' ? Number(env.MCXD_LAB_MS) || 7000 : 120000,
+  )
   const command = process.argv[2]
   if (command === 'inspect') {
     const { identity, version, issues, raw, scriptNotes } =
@@ -65,7 +75,9 @@ async function main() {
     return
   }
   if (command === 'recover') {
+    const nftResult = await nft.recover(true)
     const result = await engine.recover(true)
+    if (nftResult?.stage === 'blocked') process.exitCode = 1
     if (result?.stage === 'blocked') process.exitCode = 1
     journal.close()
     return
@@ -74,6 +86,7 @@ async function main() {
     const tick = async () => {
       try {
         journal.write(tickId, Date.now())
+        await nft.recover()
         const result = await engine.recover()
         if (result) console.error('Recovery:', result.id, result.stage)
       } catch {
@@ -99,7 +112,7 @@ async function main() {
           /^[\w.-]{1,40}$/.test(name) &&
           typeof user.token === 'string' &&
           user.token.length >= 32 &&
-          ['reader', 'editor', 'publisher'].includes(user.role),
+          ['reader', 'editor', 'publisher', 'nft'].includes(user.role),
       ),
     '需要为每位操作员设置独立的强令牌和角色',
   )
@@ -139,11 +152,11 @@ async function main() {
           !('experiment' in input),
         '禁止提交网络写入',
       )
-      const result = await engine.request(
-        { name: user[0], role: user[1].role, peer, connection },
-        req.url!.slice(1),
-        input,
-      )
+      const action = req.url!.slice(1)
+      const actor = { name: user[0], role: user[1].role, peer, connection }
+      const result = action.startsWith('nft')
+        ? await nft.request(actor, action, input)
+        : await engine.request(actor, action, input)
       res.end(JSON.stringify(result))
     } catch (e) {
       res.writeHead(e instanceof Denied ? 409 : 503).end(

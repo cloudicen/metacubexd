@@ -4,7 +4,6 @@ import type {
   GatewayOperation,
   GatewayPlan,
   GatewayState,
-  GatewayTelemetry,
   GatewayTopologySample,
 } from '@metacubexd/config-editor'
 import {
@@ -43,7 +42,7 @@ const nav = [
   ['选路检查', IconRoute],
   ['变更中心', IconHistory],
   ['站点状态', IconNetwork],
-  ['nft 命中', IconChartBar],
+  ['nft 规则管理', IconChartBar],
   ['实时拓扑', IconNetwork],
 ] as const
 const sections = ['分流规则', '代理分组', 'DNS 策略', 'YAML']
@@ -56,7 +55,6 @@ const stageLabel = {
   blocked: '恢复受阻',
 }
 const state = shallowRef<GatewayState>()
-const previous = shallowRef<GatewayTelemetry>()
 const topology = shallowRef<GatewayTopologySample>()
 const previousTopology = shallowRef<GatewayTopologySample>()
 const topologyError = ref('')
@@ -208,8 +206,6 @@ async function load(restore = true) {
   const s = await api<GatewayState>('state')
   offset = s.now - Date.now()
   now.value = s.now
-  previous.value =
-    state.value?.identity === s.identity ? state.value.telemetry : undefined
   state.value = s
   history.value = s.history
   yaml.value = restore && s.draft ? s.draft.yaml : s.yaml
@@ -253,7 +249,6 @@ function logout() {
   topologyError.value = ''
   topologyPaused.value = false
   token.value = ''
-  previous.value = undefined
   state.value = undefined
   yaml.value = ''
   history.value = []
@@ -459,7 +454,7 @@ onUnmounted(() => {
           >#{{ state.revision.slice(0, 10) }}</span
         >
         <span
-          v-if="[0, 2, 4, 5].includes(tab) && state.telemetry"
+          v-if="[0, 2, 4].includes(tab) && state.telemetry"
           class="text-xs opacity-70"
           >采样于 {{ at(state.telemetry.sampledAt)
           }}{{ dirty ? ' · 请先保存草稿再刷新' : '' }}</span
@@ -790,7 +785,7 @@ onUnmounted(() => {
           <div class="text-sm opacity-70" role="status">
             {{
               topologyError
-                ? `采样异常 · ${ topologyError}`
+                ? `采样异常 · ${topologyError}`
                 : topology
                   ? (topologyPaused ? '已暂停 · ' : '每 2 秒采样 · ') +
                     at(topology.sampledAt)
@@ -813,12 +808,8 @@ onUnmounted(() => {
         v-if="tab === 4 && state.telemetry"
         :data="state.telemetry"
       />
-      <GatewayCounters
-        v-if="tab === 5 && state.telemetry"
-        :data="state.telemetry"
-        :previous="previous"
-      />
-      <section v-if="[2, 4, 5].includes(tab) && !state.telemetry" class="box">
+      <GatewayNftManager v-if="tab === 5" :request="api" />
+      <section v-if="[2, 4].includes(tab) && !state.telemetry" class="box">
         未获取到详细采样，请确认执行器版本后刷新。
       </section>
       <div v-if="tab === 2" class="grid gap-4">

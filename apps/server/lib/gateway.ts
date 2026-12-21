@@ -16,6 +16,11 @@ const connections = new WeakMap<object, string>()
 const actions = new Set([
   'state',
   'topology',
+  'nftstate',
+  'nftplan',
+  'nftapply',
+  'nftconfirm',
+  'nftrollback',
   'status',
   'draft',
   'plan',

@@ -42,6 +42,8 @@ interface Edge {
   to: string
   direction: Direction
   rate?: number | null
+  reverseRate?: number | null
+  reverseDirection?: Direction
   label?: string
   emphasis?: boolean
   fromPort?: number
@@ -56,6 +58,9 @@ const filters = [
   ['firewall', 'nftables'],
 ] as const
 const selected = ref('kernel')
+const showVeth = ref(false)
+const expandedChains = ref<string[]>([])
+const hookDetails = ref<HTMLElement>()
 const zoom = ref(1)
 const search = ref('')
 const activeOnly = ref(false)
@@ -173,32 +178,82 @@ const edgeColor = (edge: Edge) =>
     : edge.direction === 'tx'
       ? '#139e83'
       : '#8797aa'
+interface Point {
+  x: number
+  y: number
+}
 function edgePath(edge: Edge, index: Record<string, Node>) {
   const a = index[edge.from]!
   const b = index[edge.to]!
-  const offset =
-    edge.direction === 'configured' ? 0 : edge.direction === 'rx' ? -4 : 4
-  if (a.x === b.x) {
-    const forward = a.y < b.y
-    const x1 = a.x + nodeWidth / 2 + offset
-    const y1 = a.y + (forward ? nodeHeight : 0)
-    const y2 = b.y + (forward ? 0 : nodeHeight)
-    return `M ${x1} ${y1} L ${x1} ${y2}`
+  const forward = a.x <= b.x
+  const sameColumn = a.x === b.x
+  const start = {
+    x: a.x + (forward ? nodeWidth : 0),
+    y: a.y + nodeHeight / 2 + (edge.fromPort ?? 0),
   }
-  const forward = a.x < b.x
-  const x1 = a.x + (forward ? nodeWidth : 0)
-  const y1 = a.y + nodeHeight / 2 + (edge.fromPort ?? offset)
-  const x2 = b.x + (forward ? 0 : nodeWidth)
-  const y2 = b.y + nodeHeight / 2 + (edge.toPort ?? offset)
-  const middle = (x1 + x2) / 2
-  return `M ${x1} ${y1} C ${middle} ${y1}, ${middle} ${y2}, ${x2} ${y2}`
+  const end = {
+    x: b.x + (sameColumn || !forward ? nodeWidth : 0),
+    y: b.y + nodeHeight / 2 + (edge.toPort ?? 0),
+  }
+  const p = { x: start.x + (forward ? 12 : -12), y: start.y }
+  const q = { x: end.x + (sameColumn || !forward ? 12 : -12), y: end.y }
+  const obstacles = Object.values(index).map((node) => ({
+    left: node.x - 5,
+    right: node.x + nodeWidth + 5,
+    top: node.y - 5,
+    bottom: node.y + nodeHeight + 5,
+  }))
+  function clear(u: Point, v: Point) {
+    return obstacles.every((box) => {
+      if (u.x === v.x)
+        return (
+          u.x <= box.left ||
+          u.x >= box.right ||
+          Math.max(u.y, v.y) <= box.top ||
+          Math.min(u.y, v.y) >= box.bottom
+        )
+      return (
+        u.y <= box.top ||
+        u.y >= box.bottom ||
+        Math.max(u.x, v.x) <= box.left ||
+        Math.min(u.x, v.x) >= box.right
+      )
+    })
+  }
+  const middle = (p.x + q.x) / 2
+  const xLanes = [middle, p.x, q.x].sort(
+    (x, y) => Math.abs(x - middle) - Math.abs(y - middle),
+  )
+  const yLanes = [
+    50,
+    ...obstacles.flatMap((box) => [box.top - 5, box.bottom + 5]),
+  ].sort(
+    (y, z) =>
+      Math.abs(y - p.y) +
+      Math.abs(y - q.y) -
+      Math.abs(z - p.y) -
+      Math.abs(z - q.y),
+  )
+  const options: Point[][] = [
+    ...xLanes.map((x) => [p, { x, y: p.y }, { x, y: q.y }, q]),
+    ...yLanes.map((y) => [p, { x: p.x, y }, { x: q.x, y }, q]),
+  ]
+  const route = options.find((points) =>
+    points.every((v, i) => i === 0 || clear(points[i - 1]!, v)),
+  ) ?? [p, { x: p.x, y: 50 }, { x: q.x, y: 50 }, q]
+  return [start, ...route, end]
+    .map((point, i) => `${i === 0 ? 'M' : 'L'} ${point.x} ${point.y}`)
+    .join(' ')
 }
 function edgeWidth(edge: Edge) {
+  const peak = Math.max(edge.rate ?? 0, edge.reverseRate ?? 0)
   return edge.direction === 'configured'
     ? 0.9
-    : edge.rate == null || edge.rate === 0
-      ? 0.8
-      : Math.min(2.0, 0.85 + Math.log10(1 + edge.rate) / 8)
+    : Math.min(1.7, 0.9 + Math.log10(1 + peak) / 10)
+}
+function edgeSummary(edge: Edge) {
+  if (edge.direction === 'configured') return edge.label || '配置关系'
+  return `${speed(edge.rate)} → · ← ${speed(edge.reverseRate)}`
 }
 function truncate(value: string, length = 23) {
   return value.length > length ? `${value.slice(0, length - 1)}…` : value
@@ -301,6 +356,19 @@ const graph = computed(() => {
     value?: number | null,
     label?: string,
   ) {
+    if (direction !== 'configured') {
+      const reverse = edges.find(
+        (edge) =>
+          edge.from === to &&
+          edge.to === from &&
+          edge.direction !== 'configured',
+      )
+      if (reverse) {
+        reverse.reverseRate = value
+        reverse.reverseDirection = direction
+        return
+      }
+    }
     edges.push({
       id: `${from}/${to}/${direction}`,
       from,
@@ -391,11 +459,13 @@ const graph = computed(() => {
   connect('clash', 'egress', 'configured', undefined, '策略 / 豁免')
   let y = 74
   const interfaceIds = new Map<string, string>()
-  const ordered = [...interfaceRows.value].sort((a, b) => {
-    const rank = (name: string) =>
-      name === 'eth0' ? 0 : name.startsWith('wg') ? 1 : name === 'lo' ? 2 : 3
-    return rank(a.name) - rank(b.name) || a.index - b.index
-  })
+  const ordered = interfaceRows.value
+    .filter((row) => showVeth.value || row.kind !== 'veth')
+    .sort((a, b) => {
+      const rank = (name: string) =>
+        name === 'eth0' ? 0 : name.startsWith('wg') ? 1 : name === 'lo' ? 2 : 3
+      return rank(a.name) - rank(b.name) || a.index - b.index
+    })
   for (const row of ordered) {
     const id = `if:${row.index}`
     interfaceIds.set(row.name, id)
@@ -476,7 +546,11 @@ const graph = computed(() => {
         rx: hostInterface?.tx,
         tx: hostInterface?.rx,
       })
-      connect(id, cid, 'configured', undefined, '成员')
+      if (hostInterface && !showVeth.value) {
+        // Expose the container directly while using its confirmed host-side veth counters.
+        connect(cid, id, 'rx', hostInterface.rx, '容器发出')
+        connect(id, cid, 'tx', hostInterface.tx, '容器接收')
+      } else connect(id, cid, 'configured', undefined, '成员')
       if (hostInterface && hostId) {
         // FDB pairs the host veth and container. Container RX is the host TX.
         connect(cid, hostId, 'rx', hostInterface.rx, '宿主机 RX / 容器 TX')
@@ -500,8 +574,7 @@ const graph = computed(() => {
   for (const edge of kernelEdges) {
     const peer = edge.from === 'kernel' ? edge.to : edge.from
     const port =
-      (kernelPeers.indexOf(peer) - (kernelPeers.length - 1) / 2) * spacing +
-      (edge.direction === 'rx' ? -1 : 1) * Math.min(2, spacing / 3)
+      (kernelPeers.indexOf(peer) - (kernelPeers.length - 1) / 2) * spacing
     if (edge.from === 'kernel') edge.fromPort = port
     else edge.toPort = port
   }
@@ -550,6 +623,12 @@ const visibleNodes = computed(() => {
   }
   return ids
 })
+const renderedEdges = computed(() =>
+  graph.value.edges.map((edge) => ({
+    ...edge,
+    path: edgePath(edge, graph.value.index),
+  })),
+)
 const details = computed(() => graph.value.index[selected.value])
 const selectedInterface = computed(() =>
   interfaceRows.value.find((i) => `if:${i.index}` === selected.value),
@@ -564,29 +643,88 @@ const selectedDocker = computed(() =>
       selected.value.startsWith(`docker:${d.id}/container:`),
   ),
 )
+const selectedContainer = computed(() =>
+  selectedDocker.value?.containers.find(
+    (container) =>
+      selected.value ===
+      `docker:${selectedDocker.value?.id}/container:${container.id}`,
+  ),
+)
+const containerInterface = computed(() =>
+  selectedContainer.value?.interfaceSource === 'fdb'
+    ? interfaceRows.value.find(
+        (row) => row.name === selectedContainer.value?.interface,
+      )
+    : undefined,
+)
 const selectedHook = computed(() =>
   selected.value.startsWith('hook:') ? selected.value.slice(5) : undefined,
 )
 const hookChains = computed(() =>
-  nftTables.value.flatMap((t) =>
-    t.chains
-      .filter((c) => c.hook === selectedHook.value)
-      .map((c) => ({ ...c, table: tableKey(t) })),
-  ),
+  nftTables.value.flatMap((table) => {
+    const initial = table.chains.filter(
+      (chain) => chain.hook === selectedHook.value,
+    )
+    const found = new Set(initial.map((chain) => chain.name))
+    const queue = [...initial]
+    for (const chain of queue) {
+      for (const rule of chain.rules) {
+        let targets: string[] = []
+        try {
+          const expressions = JSON.parse(rule.expression)
+          if (Array.isArray(expressions))
+            targets = expressions.flatMap((expr) =>
+              [expr.jump?.target, expr.goto?.target].filter(
+                (target): target is string => typeof target === 'string',
+              ),
+            )
+        } catch {
+          targets = Array.from(
+            rule.expression.matchAll(/\b(?:jump|goto)\s+([\w.-]+)/g),
+            (match) => match[1]!,
+          )
+        }
+        for (const target of targets) {
+          const next = table.chains.find(
+            (candidate) => candidate.name === target,
+          )
+          if (next && !found.has(target)) {
+            found.add(target)
+            queue.push(next)
+          }
+        }
+      }
+    }
+    return queue.map((chain) => ({
+      ...chain,
+      table: tableKey(table),
+      key: `${tableKey(table)}/${chain.name}`,
+      rows: nftRows.value.filter(
+        (row) => row.table === tableKey(table) && row.chain === chain.name,
+      ),
+    }))
+  }),
 )
+function toggleChain(key: string) {
+  expandedChains.value = expandedChains.value.includes(key)
+    ? expandedChains.value.filter((item) => item !== key)
+    : [...expandedChains.value, key]
+}
 function pick(id: string) {
   selected.value = id
   if (id.startsWith('hook:')) {
     nftTable.value = ''
     nftChain.value = ''
+    expandedChains.value = hookChains.value
+      .slice(0, 1)
+      .map((chain) => chain.key)
+    nextTick(() =>
+      hookDetails.value?.scrollIntoView({
+        block: 'nearest',
+        behavior: 'smooth',
+      }),
+    )
   }
-}
-function showChain(table: string, chain: string) {
-  nftTable.value = table
-  // table watcher resets chain, so set after it has run.
-  nextTick(() => {
-    nftChain.value = `${table}/${chain}`
-  })
 }
 const hoveredEdge = ref<string>()
 const edgeDetail = computed(() =>
@@ -722,6 +860,9 @@ watch(
           >
             {{ label }}
           </button>
+          <label class="veth-toggle"
+            ><input v-model="showVeth" type="checkbox" /> 显示 veth</label
+          >
         </nav>
         <div class="graph-legend">
           <span><i class="swatch rx" /> RX 入站</span
@@ -803,10 +944,12 @@ watch(
               <text x="1150" y="35">服务 / 容器</text>
             </g>
             <g
-              v-for="edge in graph.edges"
+              v-for="edge in renderedEdges"
               v-show="visibleNodes.has(edge.from) && visibleNodes.has(edge.to)"
               :key="edge.id"
               :data-graph-edge="edge.id"
+              :data-edge-from="edge.from"
+              :data-edge-to="edge.to"
               class="edge"
               :class="{
                 highlighted: edge.from === selected || edge.to === selected,
@@ -815,41 +958,67 @@ watch(
               @mouseleave="hoveredEdge = undefined"
             >
               <path
-                :d="edgePath(edge, graph.index)"
+                :d="edge.path"
                 fill="none"
-                :stroke="edgeColor(edge)"
+                :stroke="edge.reverseDirection ? '#829eac' : edgeColor(edge)"
                 :stroke-width="edgeWidth(edge)"
                 :stroke-dasharray="
-                  edge.direction === 'configured' || edge.rate == null
+                  edge.direction === 'configured' ||
+                  (edge.rate == null && edge.reverseRate == null)
                     ? '6 5'
                     : undefined
                 "
-                :marker-end="`url(#topology-arrow-${edge.direction})`"
+                :marker-end="
+                  edge.direction === 'configured'
+                    ? 'url(#topology-arrow-configured)'
+                    : undefined
+                "
                 :opacity="
-                  edge.direction !== 'configured' && edge.rate === 0
+                  edge.direction !== 'configured' &&
+                  edge.rate === 0 &&
+                  (edge.reverseRate ?? 0) === 0
                     ? 0.4
                     : 0.85
                 "
               />
-              <path
+              <circle
                 v-if="
                   edge.direction !== 'configured' &&
-                  edge.rate != null &&
-                  edge.rate > 0 &&
-                  !paused &&
-                  (hoveredEdge === edge.id ||
-                    edge.from === selected ||
-                    edge.to === selected)
+                  (edge.rate ?? 0) > 0 &&
+                  !paused
                 "
-                :d="edgePath(edge, graph.index)"
-                fill="none"
-                :stroke="edgeColor(edge)"
-                stroke-width="0.9"
-                stroke-dasharray="2 22"
-                class="flow-pulse"
-              />
+                r="2.7"
+                :fill="edgeColor(edge)"
+                class="flow-dot"
+              >
+                <animateMotion
+                  :path="edge.path"
+                  dur="2.4s"
+                  repeatCount="indefinite"
+                  calcMode="linear"
+                />
+              </circle>
+              <circle
+                v-if="
+                  edge.reverseDirection &&
+                  (edge.reverseRate ?? 0) > 0 &&
+                  !paused
+                "
+                r="2.7"
+                :fill="edge.reverseDirection === 'rx' ? '#2985bc' : '#139e83'"
+                class="flow-dot"
+              >
+                <animateMotion
+                  :path="edge.path"
+                  dur="3s"
+                  repeatCount="indefinite"
+                  keyPoints="1;0"
+                  keyTimes="0;1"
+                  calcMode="linear"
+                />
+              </circle>
               <path
-                :d="edgePath(edge, graph.index)"
+                :d="edge.path"
                 fill="none"
                 stroke="transparent"
                 stroke-width="10"
@@ -857,11 +1026,7 @@ watch(
               <title>
                 {{ graph.index[edge.from]?.label }} →
                 {{ graph.index[edge.to]?.label }} ·
-                {{
-                  edge.direction === 'configured'
-                    ? edge.label || '配置关系'
-                    : `${edge.direction.toUpperCase()} ${speed(edge.rate)}`
-                }}
+                {{ edgeSummary(edge) }}
               </title>
             </g>
             <g
@@ -872,6 +1037,7 @@ watch(
               class="graph-node"
               :class="{ selected: selected === node.id }"
               :data-graph-node="node.id"
+              :data-node-kind="node.kind"
               role="button"
               :tabindex="visibleNodes.has(node.id) ? 0 : -1"
               :aria-label="`${node.label} · ${node.subtitle}`"
@@ -926,16 +1092,19 @@ watch(
             {{
               edgeDetail.direction === 'configured'
                 ? `${edgeDetail.label || '配置关系'}（无独立计数）`
-                : speed(edgeDetail.rate)
+                : edgeSummary(edgeDetail)
             }}</span
           ><span v-else
-            >接口与 Peer
-            箭头显示各自计数器区间速率。虚线用于表示现有规则或网络成员关系。</span
+            >蓝色和绿色移动点分别表示 RX、TX
+            的实测方向；虚线表示配置关系。</span
           ><span>内层及外层 WireGuard 流量、nft 多条规则可能重复计数。</span>
         </div>
       </section>
-      <GatewayTrafficMatrix :data="data" :previous="previous" />
-      <section class="topology-box detail-panel" data-topology-details>
+      <section
+        ref="hookDetails"
+        class="topology-box detail-panel"
+        data-topology-details
+      >
         <header class="panel-title">
           <div>
             <h2>{{ details?.label || '节点详情' }}</h2>
@@ -998,6 +1167,32 @@ watch(
             <span>累计 TX</span><b>{{ humanBytes(selectedPeer.txBytes) }}</b>
           </div>
         </div>
+        <div v-else-if="selectedContainer" class="detail-grid">
+          <div>
+            <span>容器</span><b>{{ selectedContainer.name }}</b>
+          </div>
+          <div>
+            <span>Docker 网络</span><b>{{ selectedDocker?.name }}</b>
+          </div>
+          <div>
+            <span>接收速率</span><b>{{ speed(containerInterface?.tx) }}</b>
+          </div>
+          <div>
+            <span>发送速率</span><b>{{ speed(containerInterface?.rx) }}</b>
+          </div>
+          <div>
+            <span>累计接收</span
+            ><b>{{ humanBytes(containerInterface?.txBytes) }}</b>
+          </div>
+          <div>
+            <span>累计发送</span
+            ><b>{{ humanBytes(containerInterface?.rxBytes) }}</b>
+          </div>
+          <div>
+            <span>已确认宿主机接口</span
+            ><b>{{ containerInterface?.name || '未取得唯一映射' }}</b>
+          </div>
+        </div>
         <template v-else-if="selectedDocker"
           ><div class="detail-grid">
             <div>
@@ -1050,24 +1245,76 @@ watch(
             详细的活跃连接聚合见下方。活跃快照中的累计字节可能随连接关闭而减少。
           </p></template
         >
-        <template v-else-if="selectedHook"
-          ><div class="chain-summary">
-            <button
+        <template v-else-if="selectedHook">
+          <div class="chain-summary">
+            <div
               v-for="chain in hookChains"
-              :key="`${chain.table}/${chain.name}`"
-              @click="showChain(chain.table, chain.name)"
+              :key="chain.key"
+              class="hook-chain"
             >
-              <strong>{{ chain.table }} / {{ chain.name }}</strong
-              ><span
-                >priority {{ chain.priority ?? '—' }} ·
-                {{ chain.policy || '—' }} ·
-                {{ chain.rules.length }} 条规则</span
-              ></button
-            ><span v-if="!hookChains.length" class="detail-note"
+              <button
+                :aria-expanded="expandedChains.includes(chain.key)"
+                @click="toggleChain(chain.key)"
+              >
+                <strong
+                  >{{ expandedChains.includes(chain.key) ? '▾' : '▸' }}
+                  {{ chain.table }} / {{ chain.name }}</strong
+                >
+                <span
+                  >{{ chain.hook ? '基础链' : '跳转链' }} · priority
+                  {{ chain.priority ?? '—' }} · {{ chain.policy || '—' }} ·
+                  {{ chain.rules.length }} 条规则 ·
+                  {{ chain.rows.filter((r) => (r.pps ?? 0) > 0).length }}
+                  条实时命中</span
+                >
+              </button>
+              <div
+                v-if="expandedChains.includes(chain.key)"
+                class="table-scroll hook-rule-table"
+              >
+                <table class="live-table">
+                  <thead>
+                    <tr>
+                      <th>规则</th>
+                      <th>累计包</th>
+                      <th>累计字节</th>
+                      <th>新增包</th>
+                      <th>包/s</th>
+                      <th>字节/s</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr
+                      v-for="row in chain.rows"
+                      :key="row.handle"
+                      :data-hook-rule="row.handle"
+                    >
+                      <td>
+                        <small>#{{ row.handle }}</small
+                        ><br /><code>{{ row.expression }}</code>
+                      </td>
+                      <td>{{ amount(row.packets) }}</td>
+                      <td>{{ humanBytes(row.bytes) }}</td>
+                      <td>{{ amount(row.added) }}</td>
+                      <td>{{ row.pps?.toFixed(1) ?? '—' }}</td>
+                      <td>{{ speed(row.traffic) }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+                <p v-if="!chain.rows.length" class="detail-note">
+                  该链当前没有规则。
+                </p>
+              </div>
+            </div>
+            <span v-if="!hookChains.length" class="detail-note"
               >该 Hook 当前无匹配基础链，或规则采样缺失。</span
             >
-          </div></template
-        >
+          </div>
+          <p class="detail-note">
+            显示基础链和可达的 jump/goto
+            链。每条规则独立计数，同一数据包可能命中多条规则。
+          </p>
+        </template>
         <p v-else class="detail-note">
           {{
             selected === 'route:100'
@@ -1080,6 +1327,7 @@ watch(
           }}
         </p>
       </section>
+      <GatewayTrafficMatrix :data="data" :previous="previous" />
       <section class="topology-box">
         <header class="panel-title">
           <div>
@@ -1460,20 +1708,40 @@ watch(
 .edge.highlighted path:first-child {
   opacity: 1;
 }
-.flow-pulse {
-  animation: packet-flow 2.8s linear infinite;
+.flow-dot {
   pointer-events: none;
-  opacity: 0.7;
-}
-@keyframes packet-flow {
-  to {
-    stroke-dashoffset: -48;
-  }
+  opacity: 0.95;
 }
 @media (prefers-reduced-motion: reduce) {
-  .flow-pulse {
-    animation: none;
+  .flow-dot {
+    display: none;
   }
+}
+.veth-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  font-size: 12px;
+}
+.hook-chain {
+  min-width: 0;
+  width: 100%;
+}
+.hook-chain button {
+  width: 100%;
+}
+.hook-rule-table {
+  max-height: 420px;
+  margin: 8px 0 12px;
+}
+.hook-rule-table code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.edge path {
+  stroke-linejoin: round;
+  stroke-linecap: round;
 }
 .graph-footer {
   display: flex;

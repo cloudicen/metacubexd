@@ -139,6 +139,64 @@ try {
       .getByRole('status')
       .filter({ hasText: /每 2 秒采样/ })
       .waitFor()
+    const graph = page.locator('[data-topology-graph]')
+    await graph.locator('.flow-dot').first().waitFor()
+    assert.equal(
+      await graph.locator('[data-graph-node][aria-label^="veth"]').count(),
+      0,
+    )
+    const toggle = page.getByLabel('显示 veth')
+    await toggle.check()
+    assert.ok(
+      (await graph.locator('[data-graph-node][aria-label^="veth"]').count()) >
+        0,
+    )
+    await toggle.uncheck()
+    const layout = await graph.evaluate((svg) => {
+      const nodes = [...svg.querySelectorAll('[data-graph-node]')].map(
+        (node) => {
+          const [x, y] = node
+            .getAttribute('transform')
+            .match(/-?\d+(?:\.\d+)?/g)
+            .map(Number)
+          return { id: node.dataset.graphNode, x, y }
+        },
+      )
+      const edges = [...svg.querySelectorAll('[data-graph-edge]')]
+      const pairs = new Set()
+      const overlaps = []
+      for (const edge of edges) {
+        const { edgeFrom: from, edgeTo: to } = edge.dataset
+        const key = [from, to].sort().join('|')
+        if (pairs.has(key)) overlaps.push('duplicate ' + key)
+        pairs.add(key)
+        const path = edge.querySelector('path')
+        const length = path.getTotalLength()
+        for (let i = 0; i < length; i += 2) {
+          const { x, y } = path.getPointAtLength(i)
+          const hit = nodes.find(
+            (n) =>
+              n.id !== from &&
+              n.id !== to &&
+              x > n.x + 1 &&
+              x < n.x + 177 &&
+              y > n.y + 1 &&
+              y < n.y + 63,
+          )
+          if (hit) {
+            overlaps.push(key + ' crosses ' + hit.id)
+            break
+          }
+        }
+      }
+      return overlaps
+    })
+    assert.deepEqual(layout, [])
+    await graph.locator('[data-graph-node="hook:prerouting"]').click()
+    await page.locator('[data-hook-rule]').first().waitFor()
+    assert.ok(
+      (await page.locator('[data-topology-details] .hook-chain').count()) > 0,
+    )
     const matrix = page.locator('[data-traffic-matrix]')
     await matrix.waitFor()
     await matrix.getByRole('button', { name: '转发', exact: true }).click()

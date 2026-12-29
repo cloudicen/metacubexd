@@ -1,3 +1,4 @@
+import { networkIssues, openDocument } from '@metacubexd/config-editor'
 import type { Actor } from './engine'
 import { Buffer } from 'node:buffer'
 import { timingSafeEqual } from 'node:crypto'
@@ -75,6 +76,31 @@ async function main() {
         configHash: sha(raw),
       }),
     )
+    journal.close()
+    return
+  }
+  if (command === 'preflight') {
+    ensure(adapter.mode === 'policy', '需在发布模式下预检')
+    const snapshot = await adapter.inspect()
+    const issues = [
+      ...snapshot.issues,
+      ...networkIssues(snapshot.network, openDocument(snapshot.raw).data),
+    ]
+    ensure(!issues.length, issues.join(' · '))
+    ensure(
+      sha(snapshot.raw) === env.MCXD_BASE_SHA,
+      '当前文件与登记的基线不一致',
+    )
+    const checks = await adapter.validate(snapshot, snapshot.raw)
+    await adapter.verify(snapshot.raw)
+    const live = await adapter.inspect()
+    ensure(
+      live.raw === snapshot.raw &&
+        live.identity === snapshot.identity &&
+        live.fingerprint === snapshot.fingerprint,
+      '预检期间现网发生变化',
+    )
+    console.log(JSON.stringify({ checks, connectivity: 'passed' }))
     journal.close()
     return
   }

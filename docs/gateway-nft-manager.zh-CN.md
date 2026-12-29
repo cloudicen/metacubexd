@@ -25,6 +25,6 @@
 
 ## 生产权限
 
-网关继续采用 `MCXD_MODE=read-only`。仅在明确配置 `MCXD_NFT_MANAGEMENT=1`、具备独立 `nft` 角色令牌以及 watchdog 在线时允许规则写入。普通 reader 可以浏览规则；NFT 操作员不具备 Mihomo 策略编辑或发布权限。
+NFT 权限独立于 Mihomo 发布模式。仅在明确配置 `MCXD_NFT_MANAGEMENT=1`、具备独立 `nft` 角色令牌以及 watchdog 在线时允许规则写入。普通 reader 可以浏览规则；NFT 操作员不具备 Mihomo 策略编辑或发布权限。
 
 部署使用同一个 Docker Compose stack 内的独立 watch 服务，worker 与 watch 共享持久化状态目录，均使用宿主机网络命名空间和 NET_ADMIN capability。

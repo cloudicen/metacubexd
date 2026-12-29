@@ -34,6 +34,7 @@ export interface Adapter {
   experiment?: (before: Network, after: Network) => Promise<void>
   restoreExperiment?: (network: Network) => Promise<void>
   watchReady: () => boolean
+  panelReachable?: () => Promise<boolean>
 }
 export interface Actor {
   name: string
@@ -141,13 +142,31 @@ export class Engine {
     this.save(e)
     return e.op
   }
-  recover(force = false) {
+  private panelProbe?: { id: string; failures: number }
+  async recover(force = false) {
+    const pending = this.list()[0]
+    if (
+      !force &&
+      pending?.op.stage === 'pending' &&
+      this.adapter.panelReachable &&
+      this.now() < pending.op.deadline
+    ) {
+      const reachable = await this.adapter.panelReachable()
+      const previous =
+        this.panelProbe?.id === pending.op.id ? this.panelProbe.failures : 0
+      this.panelProbe = {
+        id: pending.op.id,
+        failures: reachable ? 0 : previous + 1,
+      }
+    }
     return this.journal.exclusive(async () => {
       const e = this.list()[0]
       if (!e || !active(e)) return
       if (e.op.stage === 'blocked') return force ? e.op : undefined
       if (force || e.op.stage !== 'pending' || this.now() >= e.op.deadline)
         return this.restore(e, force ? '重新启动' : '未确认或执行中断')
+      if (this.panelProbe?.id === e.op.id && this.panelProbe.failures >= 3)
+        return this.restore(e, '连续三次面板探测失败')
     })
   }
   private inspectIssues(s: Snapshot) {
@@ -169,13 +188,13 @@ export class Engine {
     s: Snapshot,
     draft: Draft,
     experiment?: Network,
+    draftOnly = false,
   ): Promise<Plan> {
-    const draftOnly = this.adapter.mode === 'read-only'
     const plan: Plan = {
       expires: this.now() + 300000,
       changes: [],
       errors: draftOnly ? [] : this.inspectIssues(s),
-      warnings: draftOnly ? s.issues : undefined,
+      warnings: draftOnly ? this.inspectIssues(s) : undefined,
       checks: [],
       raw: '',
       digest: '',
@@ -253,13 +272,13 @@ export class Engine {
       return state
     }
     ensure(editor, '没有编辑权限')
-    const nft = this.journal.read<{ stage: string }>('nft-transaction')
-    ensure(
-      !nft ||
-        !['applying', 'pending', 'restoring', 'blocked'].includes(nft.stage),
-      'NFT 事务待处理',
-    )
     return this.journal.exclusive(async () => {
+      const nft = this.journal.read<{ stage: string }>('nft-transaction')
+      ensure(
+        !nft ||
+          !['applying', 'pending', 'restoring', 'blocked'].includes(nft.stage),
+        'NFT 事务待处理',
+      )
       const list = this.list()
       const e = list[0]
       if (action === 'version') {
@@ -346,6 +365,7 @@ export class Engine {
           await this.adapter.inspect(),
           draft,
           input.experiment as Network | undefined,
+          !publisher,
         )
         this.journal.write(planKey, plan)
         const { id, expires, errors, warnings, changes, checks, digest } = plan

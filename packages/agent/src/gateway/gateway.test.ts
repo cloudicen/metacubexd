@@ -353,3 +353,46 @@ it('lets a read-only host editor validate and discard private drafts without iss
   ).toBeFalsy()
   expect((await lab.inspect()).raw).toBe(sample)
 })
+
+it('waits for consecutive independent panel failures before early rollback', async () => {
+  class PanelLab extends Lab {
+    reachable = true
+    async panelReachable() {
+      return this.reachable
+    }
+  }
+  const adapter = new PanelLab(dir)
+  engine = new Engine(journal, adapter, () => now)
+  const plan = await setup()
+  expect(await req('apply', plan)).toMatchObject({ stage: 'pending' })
+  adapter.reachable = false
+  expect(await engine.recover()).toBeUndefined()
+  adapter.reachable = true
+  expect(await engine.recover()).toBeUndefined()
+  adapter.reachable = false
+  expect(await engine.recover()).toBeUndefined()
+  expect(await engine.recover()).toBeUndefined()
+  expect(await engine.recover()).toMatchObject({
+    stage: 'restored',
+    reason: '连续三次面板探测失败',
+  })
+  expect((await adapter.inspect()).raw).toBe(sample)
+})
+
+it('prevents a policy-mode editor from invoking the runtime validator', async () => {
+  const adapter = new Lab(dir)
+  adapter.validate = async () => {
+    throw new Error('must not start a preflight container')
+  }
+  engine = new Engine(journal, adapter, () => now)
+  const editor = { ...actor, role: 'editor' as const }
+  const current = (await engine.request(editor, 'state')) as GatewayState
+  const draft = (await engine.request(editor, 'draft', {
+    base: current.revision,
+    revision: '',
+    yaml: current.yaml.replace('example.org', 'example.net'),
+  })) as { revision: string }
+  const plan = (await engine.request(editor, 'plan', draft)) as GatewayPlan
+  expect(plan.errors).toEqual([])
+  expect(plan.id).toBeUndefined()
+})

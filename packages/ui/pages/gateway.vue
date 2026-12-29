@@ -498,7 +498,7 @@ onUnmounted(() => {
               @click="run(preview)"
             >
               <IconShieldCheck :size="18" />{{
-                state.mode === 'read-only' ? '校验草稿' : '联合校验'
+                !state.canPublish ? '校验草稿' : '联合校验'
               }}
             </button>
           </div>
@@ -564,7 +564,7 @@ onUnmounted(() => {
             />{{
               state.canPublish
                 ? '有发布权限，恢复进程在线'
-                : state.canEdit && state.mode === 'read-only'
+                : state.canEdit
                   ? '可编辑并校验草稿，现网发布关闭'
                   : '发布权限不足或恢复进程离线'
             }}
@@ -938,12 +938,12 @@ onUnmounted(() => {
             {{
               plan.errors.length
                 ? '校验未通过'
-                : state.mode === 'read-only'
+                : !state.canPublish
                   ? '草稿静态校验通过'
                   : '联合校验通过'
             }}
           </h2>
-          <p v-if="state.mode === 'read-only'">
+          <p v-if="!state.canPublish">
             草稿校验使用采集到的现网状态。发布预检和应用按钮在发布模式下可用。
           </p>
           <p v-for="msg in plan.errors" :key="msg" class="text-error">
@@ -974,7 +974,7 @@ onUnmounted(() => {
           <div class="flex flex-wrap items-center gap-3">
             <button class="btn" @click="tab = 1">返回编辑</button>
             <button
-              v-if="state.mode !== 'read-only'"
+              v-if="state.canPublish"
               class="primary btn"
               :disabled="
                 busy ||

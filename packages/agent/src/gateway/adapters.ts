@@ -524,12 +524,17 @@ export class LinuxHost implements Adapter {
       '容器已替换或未登记',
     )
     ensure(supportedInvocation(bin, args), '内核启动参数尚未适配')
-    const { nft } = await this.network()
-    const dir = mkdtempSync(join(tmpdir(), 'gateway-check-'))
+    const { nft, network } = await this.network()
+    const stage = env.MCXD_CHECK_DIR ?? tmpdir()
+    ensure(stage && stage === realpathSync(stage), '未配置预检容器共享目录')
+    const dir = mkdtempSync(join(stage, 'gateway-check-'))
     try {
       const batch = join(dir, 'check.nft')
       writeFileSync(batch, `delete table ip clash\n${nft}\n`)
-      await run('nft', '-c', '-f', batch)
+      await run('nft', '-c', '-f', batch).catch(() =>
+        ensure(false, '现网 nft 语法复核失败'),
+      )
+      await this.verifyPolicyRoute(network.redirect)
       const copy = join(dir, 'config')
       cpSync(this.dir, copy, {
         recursive: true,
@@ -558,8 +563,8 @@ export class LinuxHost implements Adapter {
         inside,
         '-f',
         path,
-      )
-      return ['相同镜像 mihomo -t', '现网 nft -c']
+      ).catch(() => ensure(false, '同镜像 Mihomo 配置预检失败'))
+      return ['相同镜像 mihomo -t', '现网 nft -c', '带标记流量选路复测']
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
@@ -595,6 +600,35 @@ export class LinuxHost implements Adapter {
           })
         }
       }
+    }
+  }
+  private async verifyPolicyRoute(mark: number) {
+    const result = await run(
+      'ip',
+      '-4',
+      'route',
+      'get',
+      env.MCXD_ROUTE_IP ?? '1.1.1.1',
+      'mark',
+      String(mark),
+    )
+    ensure(
+      /^local .+\bdev lo\b.+\btable 100\b/m.test(result),
+      '透明代理标记未选中表 100 的本地路由',
+    )
+  }
+  async panelReachable() {
+    const origin = env.MCXD_PANEL_ORIGIN
+    if (!origin) return true
+    try {
+      const response = await fetch(origin, {
+        redirect: 'error',
+        signal: AbortSignal.timeout(1500),
+      })
+      await response.body?.cancel()
+      return response.ok
+    } catch {
+      return false
     }
   }
   async verify(raw: string) {
@@ -633,7 +667,17 @@ export class LinuxHost implements Adapter {
     )
     ensure(/\btcp\b/.test(sockets) && /\budp\b/.test(sockets), '透明代理未监听')
     const probe = env.MCXD_PROBE
-    ensure(probe, '缺少 DNS 复测域名')
+    ensure(
+      probe &&
+        /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i.test(probe),
+      '缺少有效的连通性复测域名',
+    )
+    const { network } = await this.network()
+    const mixedPort = Number(data['mixed-port'])
+    ensure(
+      Number.isInteger(mixedPort) && mixedPort > 0 && mixedPort <= 65535,
+      '缺少有效的 Mixed 代理端口',
+    )
     await Promise.all(
       [
         53,
@@ -642,11 +686,40 @@ export class LinuxHost implements Adapter {
             .split(':')
             .pop(),
         ),
-      ].map(async (port) => {
-        const r = new Resolver({ timeout: 2000, tries: 1 })
-        r.setServers([`127.0.0.1:${port}`])
-        await r.resolve4(probe)
-      }),
+      ]
+        .map(async (port) => {
+          const r = new Resolver({ timeout: 2000, tries: 1 })
+          r.setServers([`127.0.0.1:${port}`])
+          await r
+            .resolve4(probe)
+            .catch(() => ensure(false, `DNS ${port} 复测失败`))
+        })
+        .concat([
+          this.verifyPolicyRoute(network.redirect),
+          run(
+            'curl',
+            '-q',
+            '--silent',
+            '--show-error',
+            '--fail',
+            '--head',
+            '--output',
+            '/dev/null',
+            '--proto',
+            '=https',
+            '--connect-timeout',
+            '4',
+            '--max-time',
+            '8',
+            '--noproxy',
+            '',
+            '--proxy',
+            `http://127.0.0.1:${mixedPort}`,
+            `https://${probe}/`,
+          )
+            .then(() => undefined)
+            .catch(() => ensure(false, 'Mixed 代理 HTTPS 复测失败')),
+        ]),
     )
   }
 }

@@ -241,6 +241,7 @@ export interface GatewayPlan {
   id?: string
   expires: number
   errors: string[]
+  warnings?: string[]
   changes: string[]
   checks: string[]
   digest: string

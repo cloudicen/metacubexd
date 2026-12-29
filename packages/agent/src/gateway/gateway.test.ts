@@ -295,3 +295,61 @@ it('collects transient samples only for state, independently of the approved rev
   expect(a.revision).toBe(b.revision)
   expect((await lab.inspect()).telemetry).toBeUndefined()
 })
+
+it('lets a read-only host editor validate and discard private drafts without issuing a publish plan', async () => {
+  const validate = async () => {
+    throw new Error(
+      'isolated runtime validation must not start in read-only mode',
+    )
+  }
+  engine = new Engine(
+    journal,
+    {
+      mode: 'read-only',
+      inspect: async () => ({
+        ...(await lab.inspect()),
+        issues: ['发布环境待核实'],
+      }),
+      validate,
+      replace: lab.replace.bind(lab),
+      reload: lab.reload.bind(lab),
+      verify: lab.verify.bind(lab),
+      watchReady: () => true,
+    },
+    () => now,
+  )
+  const editor = { ...actor, role: 'editor' as const }
+  const reader = { ...actor, role: 'reader' as const }
+  const initial = (await engine.request(editor, 'state')) as GatewayState
+  expect(initial).toMatchObject({ canEdit: true, canPublish: false })
+  const input = {
+    base: initial.revision,
+    revision: '',
+    yaml: initial.yaml.replace('example.org', 'example.net'),
+  }
+  await expect(engine.request(reader, 'draft', input)).rejects.toThrow()
+  const draft = (await engine.request(editor, 'draft', input)) as {
+    revision: string
+  }
+  const plan = (await engine.request(editor, 'plan', {
+    revision: draft.revision,
+  })) as GatewayPlan
+  expect(plan.errors).toEqual([])
+  expect(plan.checks).toContain('YAML 与引用')
+  expect(plan.warnings).toEqual(['发布环境待核实'])
+  expect(plan.id).toBeUndefined()
+  await expect(
+    engine.request(editor, 'apply', { revision: draft.revision }),
+  ).rejects.toThrow('没有发布权限')
+  await expect(
+    engine.request(editor, 'draft', { discard: true, revision: 'stale' }),
+  ).rejects.toThrow()
+  await engine.request(editor, 'draft', {
+    discard: true,
+    revision: draft.revision,
+  })
+  expect(
+    ((await engine.request(editor, 'state')) as GatewayState).draft,
+  ).toBeFalsy()
+  expect((await lab.inspect()).raw).toBe(sample)
+})

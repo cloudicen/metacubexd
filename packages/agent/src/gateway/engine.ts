@@ -170,10 +170,12 @@ export class Engine {
     draft: Draft,
     experiment?: Network,
   ): Promise<Plan> {
+    const draftOnly = this.adapter.mode === 'read-only'
     const plan: Plan = {
       expires: this.now() + 300000,
       changes: [],
-      errors: this.inspectIssues(s),
+      errors: draftOnly ? [] : this.inspectIssues(s),
+      warnings: draftOnly ? s.issues : undefined,
       checks: [],
       raw: '',
       digest: '',
@@ -194,8 +196,6 @@ export class Engine {
       plan.errors.push(...result.errors)
       plan.changes = result.changes
       plan.raw = result.raw
-      if (this.adapter.mode === 'read-only')
-        plan.errors.push('只读接入禁止启动预检容器与发布')
       if (!plan.errors.length) {
         plan.checks.push(
           'YAML 与引用',
@@ -203,9 +203,11 @@ export class Engine {
           '表 100 / 110 与 WG',
           'DNS 上游',
         )
-        plan.checks.push(...(await this.adapter.validate(s, result.raw)))
-        plan.digest = sha(JSON.stringify([plan.base, result.raw, experiment]))
-        plan.id = randomUUID()
+        if (!draftOnly) {
+          plan.checks.push(...(await this.adapter.validate(s, result.raw)))
+          plan.digest = sha(JSON.stringify([plan.base, result.raw, experiment]))
+          plan.id = randomUUID()
+        }
       }
     } catch (error) {
       plan.errors.push(
@@ -318,6 +320,11 @@ export class Engine {
       ensure(!active(e), '请先解决上一笔变更')
       const draft = this.journal.read<Draft>(draftKey)
       if (action === 'draft') {
+        if (input.discard === true) {
+          ensure(input.revision === draft?.revision, '草稿版本已失效')
+          this.journal.write(draftKey, null)
+          return null
+        }
         ensure(
           input.revision === (draft?.revision ?? '') &&
             typeof input.yaml === 'string' &&
@@ -341,8 +348,8 @@ export class Engine {
           input.experiment as Network | undefined,
         )
         this.journal.write(planKey, plan)
-        const { id, expires, errors, changes, checks, digest } = plan
-        return { id, expires, errors, changes, checks, digest }
+        const { id, expires, errors, warnings, changes, checks, digest } = plan
+        return { id, expires, errors, warnings, changes, checks, digest }
       }
       ensure(action === 'apply' && publisher, '没有发布权限')
       const p = this.journal.read<Plan>(planKey)

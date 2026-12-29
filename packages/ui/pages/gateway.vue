@@ -154,6 +154,13 @@ function setServers(k: string, e: Event) {
     else delete d.dns[k]
   })
 }
+function setFakeIpMode(event: Event) {
+  const mode = value(event)
+  edit(({ dns }) => {
+    if (mode) dns['fake-ip-filter-mode'] = mode
+    else delete dns['fake-ip-filter-mode']
+  })
+}
 function addDomain() {
   const name = domain.value.trim()
   if (!name || !resolver.value) return
@@ -273,6 +280,13 @@ async function save() {
   })
   state.value = { ...s, draft }
   message.value = '草稿已保存，运行配置未改变'
+}
+async function discardDraft() {
+  const s = state.value!
+  if (!s.draft || !window.confirm('丢弃已保存的草稿并载入现网？')) return
+  await api('draft', { revision: s.draft.revision, discard: true })
+  state.value = { ...s, draft: undefined }
+  reset()
 }
 async function preview() {
   await save()
@@ -467,15 +481,25 @@ onUnmounted(() => {
             <button class="btn btn-ghost" :disabled="busy" @click="reset">
               载入现网
             </button>
+            <button
+              v-if="state.draft"
+              class="btn btn-ghost"
+              :disabled="busy"
+              @click="run(discardDraft)"
+            >
+              丢弃草稿
+            </button>
             <button class="btn" :disabled="busy" @click="run(save)">
-              {{ dirty ? '保存草稿' : '保存副本' }}
+              保存草稿
             </button>
             <button
               class="primary btn"
               :disabled="busy || base !== state.revision"
               @click="run(preview)"
             >
-              <IconShieldCheck :size="18" />联合校验
+              <IconShieldCheck :size="18" />{{
+                state.mode === 'read-only' ? '校验草稿' : '联合校验'
+              }}
             </button>
           </div>
         </template>
@@ -540,7 +564,9 @@ onUnmounted(() => {
             />{{
               state.canPublish
                 ? '有发布权限，恢复进程在线'
-                : '只读、权限不足或恢复进程离线'
+                : state.canEdit && state.mode === 'read-only'
+                  ? '可编辑并校验草稿，现网发布关闭'
+                  : '发布权限不足或恢复进程离线'
             }}
           </p>
           <p>nftables 与策略路由仅供检查</p>
@@ -730,6 +756,30 @@ onUnmounted(() => {
                   />
                 </label>
               </div>
+              <div class="grid gap-3 md:grid-cols-2">
+                <label>
+                  fake-ip-filter-mode
+                  <select
+                    class="select w-full"
+                    :value="visual.dns['fake-ip-filter-mode'] ?? ''"
+                    @change="setFakeIpMode"
+                  >
+                    <option value="">默认</option>
+                    <option value="blacklist">blacklist</option>
+                    <option value="whitelist">whitelist</option>
+                    <option value="rule">rule</option>
+                  </select>
+                </label>
+                <label>
+                  fake-ip-filter
+                  <textarea
+                    class="textarea w-full"
+                    :value="dnsList('fake-ip-filter')"
+                    placeholder="每行一个域名或规则"
+                    @change="setServers('fake-ip-filter', $event)"
+                  />
+                </label>
+              </div>
               <h2>按域名指定解析器</h2>
               <div
                 v-for="[key, item] in domains"
@@ -884,10 +934,28 @@ onUnmounted(() => {
       </div>
       <div v-if="tab === 3" class="grid gap-4">
         <section v-if="plan" class="box">
-          <h2>{{ plan.errors.length ? '发布已阻止' : '联合校验通过' }}</h2>
+          <h2>
+            {{
+              plan.errors.length
+                ? '校验未通过'
+                : state.mode === 'read-only'
+                  ? '草稿静态校验通过'
+                  : '联合校验通过'
+            }}
+          </h2>
+          <p v-if="state.mode === 'read-only'">
+            草稿校验使用采集到的现网状态。发布预检和应用按钮在发布模式下可用。
+          </p>
           <p v-for="msg in plan.errors" :key="msg" class="text-error">
             {{ msg }}
           </p>
+          <div
+            v-if="plan.warnings?.length"
+            class="my-2 rounded border border-warning/40 p-3 text-sm"
+          >
+            <strong>发布环境提示</strong>
+            <p v-for="warning in plan.warnings" :key="warning">{{ warning }}</p>
+          </div>
           <p>{{ plan.checks.join(' · ') }}</p>
           <p>
             变更字段 {{ plan.changes.join(' / ') || '无' }} · 保持 nft
@@ -906,6 +974,7 @@ onUnmounted(() => {
           <div class="flex flex-wrap items-center gap-3">
             <button class="btn" @click="tab = 1">返回编辑</button>
             <button
+              v-if="state.mode !== 'read-only'"
               class="primary btn"
               :disabled="
                 busy ||
@@ -926,9 +995,7 @@ onUnmounted(() => {
         </section>
         <section class="box">
           <h2>最近变更</h2>
-          <p v-if="!history.length">
-            尚未发布策略。保存草稿后，先运行联合校验。
-          </p>
+          <p v-if="!history.length">尚未发布策略。</p>
           <div
             v-for="op in history"
             :key="op.id"
